@@ -16,6 +16,7 @@ import com.codegeasse1.hikariadblock.ui.event.UiEvent
 import com.codegeasse1.hikariadblock.ui.event.toast
 import com.codegeasse1.hikariadblock.ui.logs.data.TimeRange
 import com.codegeasse1.hikariadblock.utils.CustomRuleParser
+import com.codegeasse1.hikariadblock.utils.DomainSanitizer
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -140,10 +141,13 @@ class LogViewModel(
 
     fun addToWhitelist(domain: String) {
         viewModelScope.launch {
-            val cleanDomain = domain.trim().lowercase()
+            val cleanDomain = DomainSanitizer.sanitizeDomain(domain)
+            if (cleanDomain.isEmpty()) return@launch
             val exists = whitelistDomainDao.exists(cleanDomain)
             if (exists == 0) {
+                customDnsRuleDao.deleteBlockRuleByDomain(cleanDomain)
                 whitelistDomainDao.insert(WhitelistDomain(domain = cleanDomain))
+                filterListRepository.loadCustomRules()
                 filterListRepository.loadWhitelist()
                 _events.toast(R.string.log_whitelisted, listOf(": $cleanDomain"))
             } else {
@@ -154,18 +158,19 @@ class LogViewModel(
 
     fun addToCustomBlockRules(domain: String) {
         viewModelScope.launch {
-            val cleanDomain = domain.trim().lowercase()
+            val cleanDomain = DomainSanitizer.sanitizeDomain(domain)
+            if (cleanDomain.isEmpty()) return@launch
             val ruleText = CustomRuleParser.formatBlockRule(cleanDomain)
             val rule = CustomRuleParser.parseRule(ruleText)
 
             if (rule != null) {
+                whitelistDomainDao.deleteByDomain(cleanDomain)
                 if (customDnsRuleDao.exists(rule.rule) == 0) {
                     customDnsRuleDao.insert(rule)
-                    filterListRepository.loadCustomRules()
-                    _events.toast(R.string.rule_added)
-                } else {
-                    _events.toast(R.string.rule_added) // Or a different string for "already exists" if desired
                 }
+                filterListRepository.loadWhitelist()
+                filterListRepository.loadCustomRules()
+                _events.toast(R.string.rule_added)
             }
         }
     }

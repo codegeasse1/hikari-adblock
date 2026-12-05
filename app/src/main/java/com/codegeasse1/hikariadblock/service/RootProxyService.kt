@@ -32,7 +32,10 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.drop
 import org.koin.java.KoinJavaComponent.getKoin
 import timber.log.Timber
 
@@ -63,6 +66,10 @@ class RootProxyService : Service() {
         val state: kotlinx.coroutines.flow.StateFlow<VpnState> = _state.asStateFlow()
 
         val isRunning: Boolean get() = _state.value == VpnState.RUNNING
+        val isActiveOrStarting: Boolean
+            get() = _state.value == VpnState.RUNNING ||
+                _state.value == VpnState.STARTING ||
+                _state.value == VpnState.RESTARTING
 
         @Volatile
         var startTimestamp: Long = 0L
@@ -92,7 +99,7 @@ class RootProxyService : Service() {
          */
         fun requestRestart(context: Context) {
             val s = _state.value
-            if (s == VpnState.RUNNING || s == VpnState.RESTARTING) {
+            if (s == VpnState.RUNNING || s == VpnState.RESTARTING || s == VpnState.STARTING) {
                 val intent = Intent(context, RootProxyService::class.java).apply {
                     action = ACTION_RESTART
                 }
@@ -104,6 +111,7 @@ class RootProxyService : Service() {
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var watchdogJob: Job? = null
     private var notificationUpdateJob: Job? = null
+    private var startJob: Job? = null
     private var retryManager = VpnRetryManager(maxRetries = 10, maxDelayMs = 60000L)
 
     @Volatile
@@ -116,6 +124,7 @@ class RootProxyService : Service() {
     private lateinit var customDnsRuleDao: CustomDnsRuleDao
     private lateinit var appNameResolver: AppNameResolver
     private lateinit var goTunnelAdapter: GoTunnelAdapter
+    private val dnsFrontendProxy = LocalDnsFrontendProxy(listenPort = 15353, upstreamPort = 15354)
     @Volatile
     private var firewallManager: FirewallManager? = null
 
@@ -157,6 +166,7 @@ class RootProxyService : Service() {
             appNameResolver = appNameResolver,
             firewallManagerProvider = { firewallManager },
             recordLogProvider = { isRecordDnsLogsEnabled },
+            clientPortTranslator = { port -> dnsFrontendProxy.resolveOriginalClientPort(port) },
         )
         observeLiveRuleChanges()
         Timber.d("RootProxyService created")
@@ -169,16 +179,24 @@ class RootProxyService : Service() {
      */
     private fun observeLiveRuleChanges() {
         serviceScope.launch {
-            whitelistDomainDao.getAll().collectLatest { filterRepo.loadWhitelist() }
+            whitelistDomainDao.getAll().drop(1).collectLatest { filterRepo.loadWhitelist() }
         }
         serviceScope.launch {
-            customDnsRuleDao.getAllFlow().collectLatest { filterRepo.loadCustomRules() }
+            customDnsRuleDao.getAllFlow().drop(1).collectLatest { filterRepo.loadCustomRules() }
         }
         serviceScope.launch {
-            firewallRuleDao.getAll().collectLatest { firewallManager?.loadRules() }
+            firewallRuleDao.getAll().drop(1).collectLatest { firewallManager?.loadRules() }
         }
         serviceScope.launch {
-            appPrefs.firewallEnabled.collectLatest { enabled ->
+            filterRepo.filterVersionFlow.drop(1).collectLatest {
+                if (_state.value == VpnState.RUNNING) {
+                    goTunnelAdapter.updateTries()
+                    goTunnelAdapter.updateCosmeticRules()
+                }
+            }
+        }
+        serviceScope.launch {
+            appPrefs.firewallEnabled.drop(1).collectLatest { enabled ->
                 if (enabled && _state.value == VpnState.RUNNING && firewallManager == null) {
                     val fw = FirewallManager(this@RootProxyService, firewallRuleDao)
                     fw.loadRules()
@@ -188,21 +206,21 @@ class RootProxyService : Service() {
                 }
             }
         }
-        // App whitelist in Root mode is enforced by iptables UIDs — re-apply
-        // automatically on change with a proxy restart (no manual action).
-        var lastApplied: Set<String>? = null
+        // App whitelist in Root mode is enforced by iptables UIDs — swap ONLY the
+        // iptables rules live without stopping the Go engine or reloading filters.
         serviceScope.launch {
-            appPrefs.whitelistedApps.collectLatest { apps ->
-                if (lastApplied == null) {
-                    lastApplied = apps
-                    return@collectLatest
-                }
-                if (apps != lastApplied) {
-                    lastApplied = apps
-                    delay(400)
-                    if (_state.value == VpnState.RUNNING) {
-                        restartProxy()
-                    }
+            appPrefs.whitelistedApps.drop(1).collectLatest { apps ->
+                delay(200)
+                if (_state.value == VpnState.RUNNING) {
+                    val newUids = apps.mapNotNull { pkg ->
+                        try {
+                            packageManager.getApplicationInfo(pkg, 0).uid
+                        } catch (_: Exception) {
+                            null
+                        }
+                    }.distinct()
+                    whitelistedUids = newUids
+                    IptablesManager.setupRules(this@RootProxyService, whitelistUids = newUids)
                 }
             }
         }
@@ -249,16 +267,22 @@ class RootProxyService : Service() {
             maxDelayMs = 60000L
         )
 
-        serviceScope.launch {
+        startJob?.cancel()
+        startJob = serviceScope.launch {
             try {
                 // 1. Load filters (same as VPN mode)
                 filterRepo.loadWhitelist()
                 filterRepo.loadCustomRules()
                 filterRepo.setYoutubeAdBlocking(appPrefs.youtubeAdBlockEnabled.first())
-                filterRepo.seedDefaultsIfNeeded()
-                filterRepo.fetchAndSyncRemoteFilterLists()
+                if (filterRepo.domainCount == 0) {
+                    filterRepo.seedDefaultsIfNeeded()
+                } else {
+                    serviceScope.launch { filterRepo.fetchAndSyncRemoteFilterLists() }
+                }
                 val result = filterRepo.loadAllEnabledFilters()
                 Timber.d("Filters loaded for Root Proxy mode: ${result.getOrDefault(0)} domains")
+
+                if (_state.value != VpnState.STARTING) return@launch
 
                 // 2. Setup engine parameters
                 val protocol = appPrefs.dnsProtocol.first().name
@@ -300,7 +324,7 @@ class RootProxyService : Service() {
                 // 3. Retry loop for Standalone mode and IPTables setup
                 // This is crucial on boot where Magisk `su` might take a few seconds to become available
                 var proxyStarted = false
-                while (!proxyStarted && retryManager.shouldRetry()) {
+                while (!proxyStarted && _state.value == VpnState.STARTING && retryManager.shouldRetry()) {
                     // Recreate the libsu shell if a non-root one got cached
                     // (happens when the first shell command ran before the
                     // su daemon was ready — see #179). Without this, every
@@ -309,20 +333,31 @@ class RootProxyService : Service() {
                     if (!IptablesManager.ensureRootShell()) {
                         Timber.w("Root shell not available yet")
                     } else {
-                        val engineStarted = goTunnelAdapter.startStandalone(port = 15353)
-                        if (engineStarted) {
+                        val engineStarted = goTunnelAdapter.startStandalone(port = 15354)
+                        val frontendStarted = engineStarted && dnsFrontendProxy.start()
+                        if (frontendStarted) {
                             if (IptablesManager.setupRules(this@RootProxyService, whitelistUids = whitelistedUids)) {
                                 proxyStarted = true
                             } else {
+                                dnsFrontendProxy.stop()
                                 goTunnelAdapter.stop() // stop engine if iptables fails
                             }
+                        } else if (engineStarted) {
+                            goTunnelAdapter.stop()
                         }
                     }
 
-                    if (!proxyStarted && retryManager.shouldRetry()) {
+                    if (!proxyStarted && _state.value == VpnState.STARTING && retryManager.shouldRetry()) {
                          Timber.w("Root Proxy establishment failed, retrying... (${retryManager.getRetryCount()}/${retryManager.getMaxRetries()})")
                          retryManager.waitForRetry()
                     }
+                }
+
+                if (_state.value != VpnState.STARTING) {
+                    dnsFrontendProxy.stop()
+                    goTunnelAdapter.stop()
+                    IptablesManager.teardownRules(this@RootProxyService)
+                    return@launch
                 }
 
                 if (!proxyStarted) {
@@ -343,47 +378,59 @@ class RootProxyService : Service() {
                 appNameResolver.startSnapshotter(serviceScope)
 
                 _state.value = VpnState.RUNNING
+                appPrefs.setVpnEnabled(true)
                 if (!preserveUptimeOnRestart || startTimestamp == 0L) {
                     startTimestamp = System.currentTimeMillis()
                 }
                 preserveUptimeOnRestart = false
-                Timber.d("Root Proxy mode active — DNS traffic redirected to :15353")
+                Timber.d("Root Proxy mode active — DNS traffic redirected to :15353 (Go :15354)")
 
                 updateNotification()
                 startNotificationUpdates()
 
                 // 4. Start watchdog
                 startWatchdog()
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
             } catch (e: Exception) {
                 Timber.e(e, "Failed to start Root Proxy mode")
-                IptablesManager.teardownRules()
-                stopSelf()
+                if (_state.value != VpnState.STOPPING && _state.value != VpnState.STOPPED) {
+                    stopProxy()
+                }
             }
         }
     }
 
     private fun stopProxy(showPausedNotification: Boolean = false) {
+        if (_state.value == VpnState.STOPPING) return
         Timber.d("Stopping Root Proxy mode")
         _state.value = VpnState.STOPPING
+        startJob?.cancel()
         watchdogJob?.cancel()
         stopNotificationUpdates()
         appNameResolver.stopSnapshotter()
 
-        // Teardown iptables rules (critical — prevents internet loss)
-        IptablesManager.teardownRules()
+        serviceScope.launch(Dispatchers.IO + NonCancellable) {
+            appPrefs.setVpnEnabled(false)
+            // Teardown iptables rules FIRST (critical — prevents internet loss)
+            IptablesManager.teardownRules(this@RootProxyService)
+            dnsFrontendProxy.stop()
+            goTunnelAdapter.stop()
 
-        // Stop Go engine
-        goTunnelAdapter.stop()
-
-        _state.value = VpnState.STOPPED
-        startTimestamp = 0L
-        if (showPausedNotification) {
-            stopForeground(STOP_FOREGROUND_DETACH)
-            showPausedNotification()
-        } else {
-            stopForeground(STOP_FOREGROUND_REMOVE)
+            withContext(Dispatchers.Main) {
+                if (_state.value != VpnState.STOPPING) return@withContext
+                _state.value = VpnState.STOPPED
+                startTimestamp = 0L
+                if (showPausedNotification) {
+                    stopForeground(STOP_FOREGROUND_DETACH)
+                    showPausedNotification()
+                } else {
+                    stopForeground(STOP_FOREGROUND_REMOVE)
+                }
+                com.codegeasse1.hikariadblock.widget.AdBlockWidgetProvider.sendUpdateBroadcast(this@RootProxyService)
+                stopSelf()
+            }
         }
-        stopSelf()
     }
 
     private fun pauseProxy() {
@@ -415,19 +462,21 @@ class RootProxyService : Service() {
         _state.value = VpnState.RESTARTING
         Timber.d("Restarting Root Proxy to apply new settings")
 
+        startJob?.cancel()
         watchdogJob?.cancel()
         stopNotificationUpdates()
         appNameResolver.stopSnapshotter()
 
         serviceScope.launch(Dispatchers.IO) {
-            // Stop Go engine
+            // Stop frontend + Go engine
+            dnsFrontendProxy.stop()
             goTunnelAdapter.stop()
 
             // Teardown iptables
-            IptablesManager.teardownRules()
+            IptablesManager.teardownRules(this@RootProxyService, restorePrivateDns = false)
 
             // Brief delay to let resources clean up
-            delay(1000L)
+            delay(200L)
 
             // Restart
             preserveUptimeOnRestart = true
@@ -464,20 +513,27 @@ class RootProxyService : Service() {
     }
 
     override fun onDestroy() {
-        Timber.d("RootProxyService onDestroy — teardown iptables")
+        Timber.d("RootProxyService onDestroy")
+        val neededTeardown = _state.value != VpnState.STOPPED
         _state.value = VpnState.STOPPED
         startTimestamp = 0L
+        startJob?.cancel()
         watchdogJob?.cancel()
         stopNotificationUpdates()
         if (::appNameResolver.isInitialized) appNameResolver.stopSnapshotter()
-        IptablesManager.teardownRules()
+        dnsFrontendProxy.stop()
+        if (::goTunnelAdapter.isInitialized) goTunnelAdapter.stop()
+        if (neededTeardown) {
+            IptablesManager.teardownRules(this)
+        }
         serviceScope.cancel()
         super.onDestroy()
     }
 
     override fun onTaskRemoved(rootIntent: Intent?) {
         Timber.d("RootProxyService onTaskRemoved — teardown iptables")
-        IptablesManager.teardownRules()
+        dnsFrontendProxy.stop()
+        IptablesManager.teardownRules(this)
         super.onTaskRemoved(rootIntent)
     }
 

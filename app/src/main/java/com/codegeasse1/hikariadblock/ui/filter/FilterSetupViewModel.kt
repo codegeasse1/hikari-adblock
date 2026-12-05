@@ -71,9 +71,9 @@ class FilterSetupViewModel(
     fun toggleFilterList(filter: FilterList) {
         viewModelScope.launch {
             filterListDao.setEnabled(filter.id, !filter.isEnabled)
-            // Recalculate the active domain count immediately even if VPN is stopped
+            // Recalculate active domain count & emit filterVersionFlow so running
+            // services update tries + flush DNS caches instantly (no full restart).
             filterRepo.loadAllEnabledFilters()
-            ServiceController.requestRestart(application.applicationContext)
         }
     }
 
@@ -103,9 +103,8 @@ class FilterSetupViewModel(
                         _events.toast(R.string.settings_add, listOf(": $name"))
                         _filterAddedEvent.tryEmit(Unit)
 
-                        // Reload all filters so the new custom filter is active
+                        // Reload all filters so the new custom filter is active instantly
                         filterRepo.loadAllEnabledFilters()
-                        ServiceController.requestRestart(application.applicationContext)
                     },
                     onFailure = { _ ->
                         _events.toast(R.string.filter_update_failed)
@@ -120,9 +119,8 @@ class FilterSetupViewModel(
         viewModelScope.launch {
             // Deletes the DB entity AND the local binary files (.trie, .bloom, .css)
             customFilterManager.deleteCustomFilter(filter)
-            // Reload the filter engine without this filter
+            // Reload the filter engine without this filter (live via filterVersionFlow)
             filterRepo.loadAllEnabledFilters()
-            ServiceController.requestRestart(application.applicationContext)
         }
     }
 

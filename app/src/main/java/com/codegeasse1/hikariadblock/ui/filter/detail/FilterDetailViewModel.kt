@@ -88,7 +88,7 @@ class FilterDetailViewModel(
         viewModelScope.launch {
             val f = filter.value ?: return@launch
             filterListDao.setEnabled(f.id, !f.isEnabled)
-            ServiceController.requestRestart(application.applicationContext)
+            filterRepo.loadAllEnabledFilters()
         }
     }
 
@@ -140,7 +140,6 @@ class FilterDetailViewModel(
                     onSuccess = { updated ->
                         _events.toast(R.string.filter_updated, listOf(updated.ruleCount))
                         filterRepo.loadAllEnabledFilters()
-                        ServiceController.requestRestart(application.applicationContext)
                     },
                     onFailure = {
                         _events.toast(R.string.filter_update_failed)
@@ -159,7 +158,7 @@ class FilterDetailViewModel(
             val f = filter.value ?: return@launch
             if (!f.isBuiltIn) {
                 filterListDao.delete(f)
-                ServiceController.requestRestart(application.applicationContext)
+                filterRepo.loadAllEnabledFilters()
             }
         }
     }
@@ -212,10 +211,9 @@ class FilterDetailViewModel(
                     _showEditDialog.value = false
                     _events.toast(R.string.filter_updated, listOf(updatedFilter.ruleCount))
 
-                    // Reload the filter engine if the URL changed (binaries re-downloaded/re-compiled)
+                    // Reload the filter engine if the URL changed (live via filterVersionFlow)
                     if (url != f.originalUrl && url != f.url) {
                         filterRepo.loadAllEnabledFilters()
-                        ServiceController.requestRestart(application.applicationContext)
                     }
                 },
                 onFailure = { error ->

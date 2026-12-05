@@ -27,6 +27,16 @@ class BootReceiver : BroadcastReceiver() {
                 val wasEnabled = prefs.vpnEnabled.first()
                 val routingMode = prefs.routingMode.first()
 
+                // Failsafe: clear any stale local global http_proxy left from before reboot/crash
+                // unless Shizuku mode is about to auto-start right here.
+                val willAutoStartShizuku = autoReconnect && wasEnabled &&
+                    routingMode == AppPreferences.ROUTING_MODE_SHIZUKU
+                if (!willAutoStartShizuku && ShizukuManager.isOurHttpProxyConfigured(context)) {
+                    if (ShizukuManager.waitForBinder(3_000L) && ShizukuManager.hasPermission()) {
+                        ShizukuManager.clearHttpProxy()
+                    }
+                }
+
                 // Root Mode: iptables rules are volatile (cleared on reboot).
                 // Re-apply rules by starting RootProxyService.
                 // Also restarts after app update (MY_PACKAGE_REPLACED).

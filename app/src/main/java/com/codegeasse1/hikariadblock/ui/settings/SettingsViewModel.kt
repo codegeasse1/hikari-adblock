@@ -23,7 +23,10 @@ import com.codegeasse1.hikariadblock.data.entities.SettingsBackup
 import com.codegeasse1.hikariadblock.data.entities.WhitelistDomain
 import com.codegeasse1.hikariadblock.data.repository.FilterListRepository
 import com.codegeasse1.hikariadblock.service.AdBlockVpnService
+import com.codegeasse1.hikariadblock.service.GoTunnelAdapter
 import com.codegeasse1.hikariadblock.service.ServiceController
+import com.codegeasse1.hikariadblock.service.VpnState
+import kotlinx.coroutines.withTimeoutOrNull
 import com.codegeasse1.hikariadblock.ui.event.UiEvent
 import com.codegeasse1.hikariadblock.ui.event.toast
 import com.codegeasse1.hikariadblock.utils.CustomRuleParser
@@ -209,15 +212,7 @@ class SettingsViewModel(
 
             if (ShizukuManager.hasPermission()) {
                 if (shizukuToggleDesired == true) {
-                    // Pre-flight probe: fail fast with the clear error dialog
-                    // (and its one-tap "Switch to Direct (VPN) mode" action)
-                    // instead of applying Shizuku mode on a device whose
-                    // ROM/kernel denies shell iptables on every backend.
-                    if (ShizukuManager.probeNetfilterBlocked()) {
-                        ShizukuProxyService.reportIptablesBlocked()
-                    } else {
-                        applyRoutingMode(AppPreferences.ROUTING_MODE_SHIZUKU)
-                    }
+                    applyRoutingMode(AppPreferences.ROUTING_MODE_SHIZUKU)
                 }
                 return@launch
             }
@@ -226,7 +221,7 @@ class SettingsViewModel(
             // mode we will switch to Shizuku once the grant arrives — remember
             // that, so that if the grant dialog backgrounds us and Android 12+
             // blocks the foreground-service start, it is retried on resume.
-            val protectionRunning = AdBlockVpnService.isRunning || RootProxyService.isRunning
+            val protectionRunning = AdBlockVpnService.isActiveOrStarting || RootProxyService.isActiveOrStarting
             if (protectionRunning && shizukuToggleDesired == true) {
                 ShizukuManager.pendingEnable = true
             }
@@ -236,20 +231,11 @@ class SettingsViewModel(
             val granted = ShizukuManager.requestPermissionAndWait()
 
             if (granted && shizukuToggleDesired == true) {
-                // Pre-flight probe: the grant just arrived, so check now
-                // whether the ROM/kernel actually allows shell netfilter. If
-                // not, surface the clear error dialog rather than entering a
-                // mode that can never work on this device.
-                if (ShizukuManager.probeNetfilterBlocked()) {
+                applyRoutingMode(AppPreferences.ROUTING_MODE_SHIZUKU)
+                if (!protectionRunning) {
+                    // Nothing was running, so the mode is only selected — there
+                    // is no foreground service to (re)start.
                     ShizukuManager.pendingEnable = false
-                    ShizukuProxyService.reportIptablesBlocked()
-                } else {
-                    applyRoutingMode(AppPreferences.ROUTING_MODE_SHIZUKU)
-                    if (!protectionRunning) {
-                        // Nothing was running, so the mode is only selected — there
-                        // is no foreground service to (re)start.
-                        ShizukuManager.pendingEnable = false
-                    }
                 }
             } else if (!granted) {
                 ShizukuManager.pendingEnable = false
@@ -265,29 +251,27 @@ class SettingsViewModel(
         appPrefs.setRoutingMode(mode)
         val context = getApplication<Application>().applicationContext
 
-        val anyRunning =
-            AdBlockVpnService.isRunning || RootProxyService.isRunning || ShizukuProxyService.isRunning
+        val anyRunning = AdBlockVpnService.isActiveOrStarting ||
+            RootProxyService.isActiveOrStarting ||
+            ShizukuProxyService.isActiveOrStarting
         if (!anyRunning) return
 
+        ServiceController.requestStop(context)
+        // Wait until all previous services reach STOPPED (up to 3s) before starting the new mode
+        withTimeoutOrNull(3_000L) {
+            while (
+                AdBlockVpnService.state.value != VpnState.STOPPED ||
+                RootProxyService.state.value != VpnState.STOPPED ||
+                ShizukuProxyService.state.value != VpnState.STOPPED
+            ) {
+                delay(50L)
+            }
+        }
+
         when (mode) {
-            AppPreferences.ROUTING_MODE_ROOT -> {
-                AdBlockVpnService.stop(context)
-                ShizukuProxyService.stop(context)
-                delay(800)
-                RootProxyService.start(context)
-            }
-            AppPreferences.ROUTING_MODE_SHIZUKU -> {
-                AdBlockVpnService.stop(context)
-                RootProxyService.stop(context)
-                delay(800)
-                ShizukuProxyService.start(context)
-            }
-            else -> {
-                RootProxyService.stop(context)
-                ShizukuProxyService.stop(context)
-                delay(800)
-                AdBlockVpnService.start(context)
-            }
+            AppPreferences.ROUTING_MODE_ROOT -> RootProxyService.start(context)
+            AppPreferences.ROUTING_MODE_SHIZUKU -> ShizukuProxyService.start(context)
+            else -> AdBlockVpnService.start(context)
         }
     }
 
@@ -330,14 +314,20 @@ class SettingsViewModel(
     fun setDnsResponseType(responseType: String) {
         viewModelScope.launch {
             appPrefs.setDnsResponseType(responseType)
-            requestVpnRestart()
+            GoTunnelAdapter.activeAdapter?.setBlockResponseType(responseType)
+                ?: requestVpnRestart()
         }
     }
 
     fun setSafeSearchEnabled(enabled: Boolean) {
         viewModelScope.launch {
             appPrefs.setSafeSearchEnabled(enabled)
-            requestVpnRestart()
+            val adapter = GoTunnelAdapter.activeAdapter
+            if (adapter != null) {
+                adapter.configureSafeSearch(enabled, appPrefs.youtubeRestrictedMode.first())
+            } else {
+                requestVpnRestart()
+            }
         }
     }
 
@@ -345,7 +335,12 @@ class SettingsViewModel(
     fun setYoutubeRestrictedMode(enabled: Boolean) {
         viewModelScope.launch {
             appPrefs.setYoutubeRestrictedMode(enabled)
-            requestVpnRestart()
+            val adapter = GoTunnelAdapter.activeAdapter
+            if (adapter != null) {
+                adapter.configureSafeSearch(appPrefs.safeSearchEnabled.first(), enabled)
+            } else {
+                requestVpnRestart()
+            }
         }
     }
 

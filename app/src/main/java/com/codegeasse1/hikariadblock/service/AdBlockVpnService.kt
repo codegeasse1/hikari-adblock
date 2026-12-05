@@ -100,10 +100,11 @@ class AdBlockVpnService : VpnService() {
         private const val ALERT_CHANNEL_ID = "hikari_vpn_alert_channel"
         private const val NETWORK_STABILIZATION_DELAY_MS = 2000L
         private const val RESTART_CLEANUP_DELAY_MS = 1000L
+        private const val FAST_REESTABLISH_DELAY_MS = 80L
 
         // How long stopVpn() waits for the native Go engine teardown before
         // completing the service shutdown regardless (see stopVpn, #232).
-        private const val GO_STOP_TIMEOUT_MS = 5_000L
+        private const val GO_STOP_TIMEOUT_MS = 2_000L
         const val ACTION_START = "com.codegeasse1.hikariadblock.START_VPN"
         const val ACTION_STOP = "com.codegeasse1.hikariadblock.STOP_VPN"
         const val ACTION_PAUSE_1H = "com.codegeasse1.hikariadblock.PAUSE_VPN_1H"
@@ -130,6 +131,10 @@ class AdBlockVpnService : VpnService() {
         val isConnecting: Boolean get() = _state.value == VpnState.STARTING
         val isRestarting: Boolean get() = _state.value == VpnState.RESTARTING
         val isStopping: Boolean get() = _state.value == VpnState.STOPPING
+        val isActiveOrStarting: Boolean
+            get() = _state.value == VpnState.RUNNING ||
+                _state.value == VpnState.STARTING ||
+                _state.value == VpnState.RESTARTING
 
         @Volatile
         var startTimestamp = 0L
@@ -218,6 +223,9 @@ class AdBlockVpnService : VpnService() {
     private var batteryMonitoringJob: Job? = null
     private var notificationUpdateJob: Job? = null
     private var networkSwitchJob: Job? = null
+    private var startJob: Job? = null
+    private var reestablishJob: Job? = null
+    private var reestablishDebounceJob: Job? = null
     private val networkAvailableFlow = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
 
     /** WireGuard config JSON with hostname endpoints pre-resolved to IPs.
@@ -349,6 +357,10 @@ class AdBlockVpnService : VpnService() {
         isReconnecting = true
 
         // Stop monitoring (lightweight, safe on main thread)
+        startJob?.cancel()
+        reestablishDebounceJob?.cancel()
+        reestablishJob?.cancel()
+        networkSwitchJob?.cancel()
         networkMonitor?.stopMonitoring()
         stopBatteryMonitoring()
         stopNotificationUpdates()
@@ -386,49 +398,86 @@ class AdBlockVpnService : VpnService() {
      * every DNS query, so refreshing those sets is all that's needed.
      */
     private fun observeLiveRuleChanges() {
-        // Whitelist domain changes (add/remove) → live
+        // Whitelist domain changes (add/remove) → live refresh + fast tunnel swap
+        // to flush netd & browser DNS caches so sites work immediately.
         serviceScope.launch {
-            whitelistDomainDao.getAll().collectLatest { filterRepo.loadWhitelist() }
+            whitelistDomainDao.getAll().drop(1).collectLatest {
+                filterRepo.loadWhitelist()
+                if (_state.value == VpnState.RUNNING) {
+                    scheduleInstantReestablish("whitelist changed")
+                }
+            }
         }
 
-        // Custom block/allow rules (blocklist, custom rules screens) → live
+        // Custom block/allow rules (blocklist, custom rules screens) → live + flush
         serviceScope.launch {
-            customDnsRuleDao.getAllFlow().collectLatest { filterRepo.loadCustomRules() }
+            customDnsRuleDao.getAllFlow().drop(1).collectLatest {
+                filterRepo.loadCustomRules()
+                if (_state.value == VpnState.RUNNING) {
+                    scheduleInstantReestablish("custom DNS rule changed")
+                }
+            }
         }
 
-        // Per-app firewall rule changes → live
+        // Per-app firewall rule changes → live + flush
         serviceScope.launch {
-            firewallRuleDao.getAll().collectLatest { firewallManager?.loadRules() }
+            firewallRuleDao.getAll().drop(1).collectLatest {
+                firewallManager?.loadRules()
+                if (_state.value == VpnState.RUNNING) {
+                    scheduleInstantReestablish("firewall rules changed")
+                }
+            }
         }
 
-        // Firewall master switch → create/destroy the FirewallManager live
+        // Firewall master switch → create/destroy the FirewallManager live + flush
         serviceScope.launch {
-            appPrefs.firewallEnabled.collectLatest { enabled ->
-                if (enabled && _state.value == VpnState.RUNNING && firewallManager == null) {
-                    val fw = FirewallManager(this@AdBlockVpnService, firewallRuleDao)
-                    fw.loadRules()
-                    firewallManager = fw
-                    Timber.d("Firewall enabled while VPN running — rules loaded live")
+            appPrefs.firewallEnabled.drop(1).collectLatest { enabled ->
+                if (enabled && _state.value == VpnState.RUNNING) {
+                    if (firewallManager == null) {
+                        val fw = FirewallManager(this@AdBlockVpnService, firewallRuleDao)
+                        fw.loadRules()
+                        firewallManager = fw
+                    }
+                    scheduleInstantReestablish("firewall toggled on")
                 } else if (!enabled) {
                     firewallManager = null
+                    if (_state.value == VpnState.RUNNING) {
+                        scheduleInstantReestablish("firewall toggled off")
+                    }
+                }
+            }
+        }
+
+        // Filter list toggles / updates / YouTube ad block → live update tries + flush
+        serviceScope.launch {
+            filterRepo.filterVersionFlow.drop(1).collectLatest {
+                if (_state.value == VpnState.RUNNING) {
+                    goTunnelAdapter.updateTries()
+                    goTunnelAdapter.updateCosmeticRules()
+                    scheduleInstantReestablish("filter lists updated")
                 }
             }
         }
 
         // App whitelist is enforced by the kernel (VpnService.addDisallowedApplication),
         // so the tunnel itself must be rebuilt — do it automatically and fast.
-        var lastApplied: Set<String>? = null
         serviceScope.launch {
-            appPrefs.whitelistedApps.collectLatest { apps ->
-                if (lastApplied == null) {
-                    lastApplied = apps
-                    return@collectLatest
+            appPrefs.whitelistedApps.drop(1).collectLatest {
+                if (_state.value == VpnState.RUNNING) {
+                    scheduleInstantReestablish("app whitelist changed")
                 }
-                if (apps != lastApplied) {
-                    lastApplied = apps
-                    delay(400) // coalesce rapid toggles
-                    requestReestablish()
-                }
+            }
+        }
+    }
+
+    private fun scheduleInstantReestablish(reason: String) {
+        if (_state.value != VpnState.RUNNING) return
+        reestablishDebounceJob?.cancel()
+        reestablishDebounceJob = serviceScope.launch {
+            delay(150L)
+            if (_state.value == VpnState.RUNNING) {
+                Timber.d("Instant VPN re-establish triggered ($reason)")
+                requestReestablish()
             }
         }
     }
@@ -440,29 +489,34 @@ class AdBlockVpnService : VpnService() {
             return
         }
         reestablishInProgress = true
-        serviceScope.launch(Dispatchers.IO) {
+        reestablishJob = serviceScope.launch(Dispatchers.IO) {
             try {
                 doReestablish()
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
             } catch (e: Exception) {
                 Timber.e(e, "Fast re-establish failed")
             } finally {
                 reestablishInProgress = false
-                if (reestablishPending) {
+                if (reestablishPending && _state.value == VpnState.RUNNING) {
                     reestablishPending = false
                     requestReestablish()
+                } else {
+                    reestablishPending = false
                 }
             }
         }
     }
 
     /**
-     * Fast silent tunnel rebuild applied when the app whitelist changes.
-     * Stops the Go engine, re-establishes the VPN with the new disallowed
-     * apps, and restarts the engine — WITHOUT reloading/recompiling filters,
-     * so it's near-instant (unlike a full [restartVpn]).
+     * Fast silent tunnel rebuild applied when rules or app whitelist change.
+     * Stops the Go engine, re-establishes the VPN (giving Android a new netId
+     * so netd and browser DNS caches flush immediately), and restarts the engine
+     * WITHOUT reloading/recompiling filters.
      */
     private suspend fun doReestablish() {
-        Timber.d("Re-establishing VPN tunnel for app whitelist change (no filter reload)")
+        if (_state.value != VpnState.RUNNING) return
+        Timber.d("Re-establishing VPN tunnel (no filter reload)")
         goTunnelAdapter.stop()
         try {
             vpnInterface?.close()
@@ -470,11 +524,19 @@ class AdBlockVpnService : VpnService() {
             Timber.e(e, "Error closing VPN interface during re-establish")
         }
         vpnInterface = null
-        delay(RESTART_CLEANUP_DELAY_MS)
+        delay(FAST_REESTABLISH_DELAY_MS)
+        if (_state.value != VpnState.RUNNING) return
         val whitelistedApps = appPrefs.getWhitelistedAppsSnapshot()
         if (!establishVpn(whitelistedApps)) {
-            Timber.e("Re-establish failed, falling back to full restart")
-            restartVpn()
+            if (_state.value == VpnState.RUNNING) {
+                Timber.e("Re-establish failed, falling back to full restart")
+                restartVpn()
+            }
+            return
+        }
+        if (_state.value != VpnState.RUNNING) {
+            try { vpnInterface?.close() } catch (_: Exception) {}
+            vpnInterface = null
             return
         }
         startEngineForSession()
@@ -576,7 +638,8 @@ class AdBlockVpnService : VpnService() {
         // Start network monitoring
         networkMonitor?.startMonitoring()
 
-        serviceScope.launch {
+        startJob?.cancel()
+        startJob = serviceScope.launch {
             try {
                 val startupTime = System.currentTimeMillis()
 
@@ -593,10 +656,15 @@ class AdBlockVpnService : VpnService() {
                 filterRepo.loadCustomRules()
                 filterRepo.setYoutubeAdBlocking(appPrefs.youtubeAdBlockEnabled.first())
 
-                filterRepo.seedDefaultsIfNeeded()
-                filterRepo.fetchAndSyncRemoteFilterLists()
+                if (filterRepo.domainCount == 0) {
+                    filterRepo.seedDefaultsIfNeeded()
+                } else {
+                    serviceScope.launch { filterRepo.fetchAndSyncRemoteFilterLists() }
+                }
                 val result = filterRepo.loadAllEnabledFilters()
                 Timber.d("Filters loaded: ${result.getOrDefault(0)} domains")
+
+                if (_state.value != VpnState.STARTING) return@launch
 
                 // ── Phase 2: Read all preferences in parallel ──
                 connectingPhase = getString(R.string.vpn_phase_preparing_dns)
@@ -653,15 +721,21 @@ class AdBlockVpnService : VpnService() {
                 updateNotification()
 
                 var vpnEstablished = false
-                while (!vpnEstablished && retryManager.shouldRetry()) {
+                while (!vpnEstablished && _state.value == VpnState.STARTING && retryManager.shouldRetry()) {
                     vpnEstablished = establishVpn(whitelistedApps)
 
-                    if (!vpnEstablished && retryManager.shouldRetry()) {
+                    if (!vpnEstablished && _state.value == VpnState.STARTING && retryManager.shouldRetry()) {
                         Timber
                             .w("VPN establishment failed, retrying... (${retryManager.getRetryCount()}/${retryManager.getMaxRetries()})")
                         updateNotification()
                         retryManager.waitForRetry()
                     }
+                }
+
+                if (_state.value != VpnState.STARTING) {
+                    try { vpnInterface?.close() } catch (_: Exception) {}
+                    vpnInterface = null
+                    return@launch
                 }
 
                 if (!vpnEstablished) {
@@ -746,15 +820,6 @@ class AdBlockVpnService : VpnService() {
                 val splitDnsZones = appPrefs.splitDnsZones.first()
                 goTunnelAdapter.setSplitDNSZones(splitDnsZones)
 
-                // Dynamically update Go Engine Native Tries whenever filters change (enabled/disabled/deleted)
-                // We use drop(1) because start() already calls updateTries() once on boot.
-                launch {
-                    filterRepo.domainCountFlow.drop(1).collectLatest { count ->
-                        Timber.d("Filter count changed to $count. Dynamically updating Native Go Tries.")
-                        goTunnelAdapter.updateTries()
-                    }
-                }
-
                 // Read routing mode and WireGuard config
                 // Use the pre-resolved config (hostnames→IPs) from establishVpn(),
                 // NOT the raw prefs value which may contain unresolvable hostnames.
@@ -791,9 +856,13 @@ class AdBlockVpnService : VpnService() {
                     )
                 }
 
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
             } catch (e: Exception) {
                 Timber.e(e, "VPN startup failed")
-                stopVpn()
+                if (_state.value != VpnState.STOPPING && _state.value != VpnState.STOPPED) {
+                    stopVpn()
+                }
             }
         }
     }
@@ -1106,8 +1175,13 @@ class AdBlockVpnService : VpnService() {
     }
 
     private fun stopVpn(showStoppedNotification: Boolean = true) {
+        if (_state.value == VpnState.STOPPING) return
         _state.value = VpnState.STOPPING
         isReconnecting = false
+        reestablishPending = false
+        startJob?.cancel()
+        reestablishDebounceJob?.cancel()
+        reestablishJob?.cancel()
         networkSwitchJob?.cancel()
         startTimestamp = 0L
 
@@ -1164,7 +1238,6 @@ class AdBlockVpnService : VpnService() {
                 _state.value = VpnState.STOPPED
                 lastStoppedTimestamp = System.currentTimeMillis()
                 _privateDnsStrict.value = false
-                stopForeground(STOP_FOREGROUND_REMOVE)
                 if (showStoppedNotification) {
                     stopForeground(STOP_FOREGROUND_DETACH)
                     showStoppedNotification()

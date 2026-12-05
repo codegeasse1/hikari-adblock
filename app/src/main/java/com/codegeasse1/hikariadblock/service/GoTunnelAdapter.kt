@@ -49,6 +49,11 @@ class GoTunnelAdapter(
      * Returns whether DNS logs should be recorded to the database.
      */
     private val recordLogProvider: () -> Boolean,
+    /**
+     * Optional source-port translator used by [LocalDnsFrontendProxy] so
+     * forwarded local packets keep the originating app's source port.
+     */
+    private val clientPortTranslator: ((Int) -> Int)? = null,
 ) {
     private val engine = tunnel.Tunnel.newEngine()
 
@@ -185,8 +190,9 @@ class GoTunnelAdapter(
     private fun setupAppResolver() {
         engine.setAppResolver(AppResolver { sourcePort, sourceIP, destIP, destPort ->
             try {
+                val realPort = clientPortTranslator?.invoke(sourcePort.toInt()) ?: sourcePort.toInt()
                 val identity = appNameResolver.resolveIdentity(
-                    sourcePort.toInt(), sourceIP, destIP, destPort.toInt()
+                    realPort, sourceIP, destIP, destPort.toInt()
                 )
                 // Prefer packageName so the LogCallback can resolve a real
                 // app label. For system UIDs (netd 1052, dns_resolver, …)

@@ -329,13 +329,14 @@ fun HomeScreen(
                 }
             }
 
-            // Power button — never blocked by filter loading
+            // Power button — tapping while connecting cancels/stops immediately
             PowerButton(
                 isActive = vpnEnabled,
                 isConnecting = vpnConnecting || vpnStopping,
+                allowClickWhileConnecting = !vpnStopping,
                 onClick = {
-                    if (!vpnConnecting && !vpnStopping) {
-                        if (vpnEnabled) {
+                    if (!vpnStopping) {
+                        if (vpnEnabled || vpnConnecting) {
                             viewModel.stopVpn(context)
                         } else {
                             if (!isNonVpnMode && VpnUtils.isOtherVpnActive(context)) {

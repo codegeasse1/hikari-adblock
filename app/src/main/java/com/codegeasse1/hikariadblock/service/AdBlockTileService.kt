@@ -27,19 +27,18 @@ class AdBlockTileService : TileService() {
     override fun onClick() {
         super.onClick()
 
-        // Don't allow toggling while VPN is still tearing down
-        if (AdBlockVpnService.isStopping) return
+        // Don't allow toggling while a service is still tearing down
+        if (AdBlockVpnService.isStopping ||
+            RootProxyService.state.value == VpnState.STOPPING ||
+            ShizukuProxyService.state.value == VpnState.STOPPING
+        ) return
 
-        val isShizukuRunning = ShizukuProxyService.isRunning
-        val isRootProxyRunning = RootProxyService.isRunning
-        val isVpnRunning = AdBlockVpnService.isRunning
+        val anyActive = ShizukuProxyService.isActiveOrStarting ||
+            RootProxyService.isActiveOrStarting ||
+            AdBlockVpnService.isActiveOrStarting
 
-        if (isShizukuRunning) {
-            ShizukuProxyService.stop(this)
-        } else if (isRootProxyRunning) {
-            RootProxyService.stop(this)
-        } else if (isVpnRunning) {
-            AdBlockVpnService.stop(this)
+        if (anyActive) {
+            ServiceController.requestStop(this)
         } else {
             val routingMode = runBlocking { appPrefs.getRoutingModeSnapshot() }
             when (routingMode) {
@@ -72,10 +71,9 @@ class AdBlockTileService : TileService() {
             }
         }
 
-        // Update tile after a short delay to reflect new state
+        // Update tile immediately to reflect toggled target state
         qsTile?.let { tile ->
-            val isRunning = AdBlockVpnService.isRunning || RootProxyService.isRunning || ShizukuProxyService.isRunning
-            tile.state = if (isRunning) Tile.STATE_INACTIVE else Tile.STATE_ACTIVE
+            tile.state = if (anyActive) Tile.STATE_INACTIVE else Tile.STATE_ACTIVE
             tile.updateTile()
         }
     }

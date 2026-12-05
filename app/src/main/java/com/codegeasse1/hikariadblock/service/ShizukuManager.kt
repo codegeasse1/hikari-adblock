@@ -2,6 +2,7 @@ package com.codegeasse1.hikariadblock.service
 
 import android.content.Context
 import android.content.pm.PackageManager
+import android.provider.Settings
 import rikka.shizuku.Shizuku
 import timber.log.Timber
 import java.io.InputStream
@@ -273,7 +274,7 @@ object ShizukuManager {
          *  visible in the output instead of looking like an empty table. */
         val accessProbeCommand: String,
         val setupCommands: (Context, Boolean, Collection<Int>) -> List<String>,
-        val teardownCommands: () -> List<String>,
+        val teardownCommands: (String?) -> List<String>,
         val activeCheckCommand: String,
         val activeMarker: String,
     )
@@ -287,8 +288,8 @@ object ShizukuManager {
                 IptablesManager.buildSetupCommandsIpv4(ctx, blockDoT, wl, bin = IptablesManager.BIN_IPV4) +
                     IptablesManager.buildSetupCommandsIpv6(ctx, blockDoT, wl, bin6 = IptablesManager.BIN_IPV6)
             },
-            teardownCommands = {
-                IptablesManager.buildTeardownCommands(IptablesManager.BIN_IPV4, IptablesManager.BIN_IPV6)
+            teardownCommands = { restoreMode ->
+                IptablesManager.buildTeardownCommands(IptablesManager.BIN_IPV4, IptablesManager.BIN_IPV6, restoreMode)
             },
             activeCheckCommand = "${IptablesManager.BIN_IPV4} -t nat -L OUTPUT -n 2>/dev/null",
             activeMarker = IptablesManager.CHAIN,
@@ -301,8 +302,8 @@ object ShizukuManager {
                 IptablesManager.buildSetupCommandsIpv4(ctx, blockDoT, wl, bin = IptablesManager.BIN_NFT_IPV4) +
                     IptablesManager.buildSetupCommandsIpv6(ctx, blockDoT, wl, bin6 = IptablesManager.BIN_NFT_IPV6)
             },
-            teardownCommands = {
-                IptablesManager.buildTeardownCommands(IptablesManager.BIN_NFT_IPV4, IptablesManager.BIN_NFT_IPV6)
+            teardownCommands = { restoreMode ->
+                IptablesManager.buildTeardownCommands(IptablesManager.BIN_NFT_IPV4, IptablesManager.BIN_NFT_IPV6, restoreMode)
             },
             activeCheckCommand = "${IptablesManager.BIN_NFT_IPV4} -t nat -L OUTPUT -n 2>/dev/null",
             activeMarker = IptablesManager.CHAIN,
@@ -314,7 +315,7 @@ object ShizukuManager {
             setupCommands = { ctx, blockDoT, wl ->
                 NftablesManager.buildSetupCommands(ctx, blockDoT, wl)
             },
-            teardownCommands = { NftablesManager.buildTeardownCommands() },
+            teardownCommands = { _ -> NftablesManager.buildTeardownCommands() },
             activeCheckCommand = NftablesManager.activeCheckCommand(),
             activeMarker = NftablesManager.ACTIVE_MARKER,
         ),
@@ -529,8 +530,12 @@ object ShizukuManager {
     ): SetupResult {
         Timber.d("Setting up Shizuku iptables rules (blockDoT=$blockDoT, whitelistUids=$whitelistUids)")
 
+        IptablesManager.savePrivateDnsModeIfNeeded(context) {
+            exec("settings get global private_dns_mode", logErrors = false).output.trim()
+        }
+
         // Always teardown first (idempotent, and clears rules left by either backend)
-        teardownRules()
+        teardownRules(context = null, restorePrivateDns = false)
 
         var sawBlocked = false
         for (backend in FIREWALL_BACKENDS) {
@@ -545,7 +550,7 @@ object ShizukuManager {
                 BackendOutcome.FAILED -> Unit // try the next backend
             }
             // Clean up any partial state before trying the next backend
-            teardownBackend(backend)
+            teardownBackend(backend, restoreMode = null)
         }
 
         activeBackend = null
@@ -562,13 +567,14 @@ object ShizukuManager {
      * every backend, so it also cleans rules left by a previous process run
      * that used a different backend. Safe/idempotent.
      */
-    fun teardownRules() {
-        for (backend in FIREWALL_BACKENDS) teardownBackend(backend)
-        Timber.d("Shizuku iptables teardown done, Private DNS restored")
+    fun teardownRules(context: Context? = null, restorePrivateDns: Boolean = true) {
+        val restoreMode = if (restorePrivateDns) IptablesManager.consumeSavedPrivateDnsMode(context) else null
+        for (backend in FIREWALL_BACKENDS) teardownBackend(backend, restoreMode)
+        Timber.d("Shizuku iptables teardown done, restorePrivateDns=$restoreMode")
     }
 
-    private fun teardownBackend(backend: FirewallBackend) {
-        for (cmd in backend.teardownCommands()) {
+    private fun teardownBackend(backend: FirewallBackend, restoreMode: String?) {
+        for (cmd in backend.teardownCommands(restoreMode)) {
             if (exec(cmd, logErrors = false).timedOut) break
         }
     }
@@ -578,5 +584,61 @@ object ShizukuManager {
         val backend = activeBackend
         if (backend != null) return isActive(backend)
         return FIREWALL_BACKENDS.any { isActive(it) }
+    }
+
+    // ── Non-root Shizuku HTTP Proxy support ─────────────────────────────
+
+    /**
+     * Configure Android's system-wide HTTP proxy via Shizuku (`UID 2000` shell).
+     * Works on all non-root Android devices without creating a VPN or showing
+     * a VPN icon.
+     */
+    fun setHttpProxy(host: String = "127.0.0.1", port: Int): Boolean {
+        val target = "$host:$port"
+        val put = exec("settings put global http_proxy $target")
+        if (!put.ok) {
+            Timber.e("Failed to set global http_proxy=$target: ${put.output}")
+            return false
+        }
+        return isHttpProxyActive(port, host)
+    }
+
+    /**
+     * Clear Android's global HTTP proxy so traffic returns directly to normal.
+     * Uses the standard `:0` + key-delete sequence so ConnectivityService
+     * notifies apps immediately (`PROXY_CHANGE_ACTION`).
+     */
+    fun clearHttpProxy(): Boolean {
+        val res = exec(
+            "settings put global http_proxy :0; " +
+                "settings delete global http_proxy; " +
+                "settings delete global global_http_proxy_host; " +
+                "settings delete global global_http_proxy_port",
+            logErrors = false,
+        )
+        Timber.d("Cleared Shizuku global http_proxy (ok=${res.ok})")
+        return res.ok
+    }
+
+    fun isHttpProxyActive(port: Int, host: String = "127.0.0.1"): Boolean {
+        val expected = "$host:$port"
+        val res = exec("settings get global http_proxy", logErrors = false)
+        return res.ok && res.output.trim() == expected
+    }
+
+    /**
+     * Read `Settings.Global.HTTP_PROXY` directly without spawning a Shizuku shell,
+     * used to detect a leftover local proxy from an unclean process death.
+     */
+    fun isOurHttpProxyConfigured(context: Context): Boolean {
+        return try {
+            val current = Settings.Global.getString(
+                context.contentResolver,
+                Settings.Global.HTTP_PROXY
+            )?.trim() ?: return false
+            current.startsWith("127.0.0.1:") && current != "127.0.0.1:0"
+        } catch (_: Exception) {
+            false
+        }
     }
 }

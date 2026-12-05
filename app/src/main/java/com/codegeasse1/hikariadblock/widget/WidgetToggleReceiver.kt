@@ -8,6 +8,7 @@ import com.codegeasse1.hikariadblock.MainActivity
 import com.codegeasse1.hikariadblock.data.datastore.AppPreferences
 import com.codegeasse1.hikariadblock.service.AdBlockVpnService
 import com.codegeasse1.hikariadblock.service.RootProxyService
+import com.codegeasse1.hikariadblock.service.ServiceController
 import com.codegeasse1.hikariadblock.service.ShizukuProxyService
 import com.codegeasse1.hikariadblock.utils.VpnUtils
 import kotlinx.coroutines.CoroutineScope
@@ -44,31 +45,12 @@ class WidgetToggleReceiver : BroadcastReceiver() {
     }
 
     private suspend fun toggleVpn(context: Context) {
-        // Stop logic: evaluate running status of all services
-        if (AdBlockVpnService.isRunning || RootProxyService.isRunning || ShizukuProxyService.isRunning) {
-            // Stop AdBlockVpnService if running
-            if (AdBlockVpnService.isRunning) {
-                val stopIntent = Intent(context, AdBlockVpnService::class.java).apply {
-                    action = AdBlockVpnService.ACTION_STOP
-                }
-                context.startService(stopIntent)
-            }
-            
-            // Stop RootProxyService if running
-            if (RootProxyService.isRunning) {
-                val stopIntent = Intent(context, RootProxyService::class.java).apply {
-                    action = RootProxyService.ACTION_STOP
-                }
-                context.startService(stopIntent)
-            }
-
-            // Stop ShizukuProxyService if running
-            if (ShizukuProxyService.isRunning) {
-                val stopIntent = Intent(context, ShizukuProxyService::class.java).apply {
-                    action = ShizukuProxyService.ACTION_STOP
-                }
-                context.startService(stopIntent)
-            }
+        // Stop logic: evaluate running/starting status of all services
+        if (AdBlockVpnService.isActiveOrStarting ||
+            RootProxyService.isActiveOrStarting ||
+            ShizukuProxyService.isActiveOrStarting
+        ) {
+            ServiceController.requestStop(context)
         } else {
             val appPrefs = AppPreferences(context)
             val routingMode = appPrefs.routingMode.first()

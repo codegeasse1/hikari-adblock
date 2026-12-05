@@ -23,6 +23,7 @@ import com.codegeasse1.hikariadblock.utils.LocaleHelper
 import com.codegeasse1.hikariadblock.service.AdBlockVpnService
 import com.codegeasse1.hikariadblock.service.IptablesManager
 import com.codegeasse1.hikariadblock.service.RootProxyService
+import com.codegeasse1.hikariadblock.service.ServiceController
 import com.codegeasse1.hikariadblock.service.ShizukuManager
 import com.codegeasse1.hikariadblock.service.ShizukuProxyService
 import com.codegeasse1.hikariadblock.utils.AppScope
@@ -156,15 +157,6 @@ class MainActivity : ComponentActivity() {
                 return@launch
             }
             if (!ShizukuManager.isBinderAlive() || !ShizukuManager.hasPermission()) return@launch
-            // Pre-flight probe: if the ROM/kernel denies shell netfilter access
-            // on every backend, starting the service would only burn the whole
-            // retry budget before failing. Surface the clear, actionable error
-            // now instead.
-            if (ShizukuManager.probeNetfilterBlocked()) {
-                ShizukuManager.pendingEnable = false
-                ShizukuProxyService.reportIptablesBlocked()
-                return@launch
-            }
             withContext(Dispatchers.Main) {
                 if (ShizukuProxyService.start(this@MainActivity)) {
                     ShizukuManager.pendingEnable = false
@@ -203,30 +195,14 @@ class MainActivity : ComponentActivity() {
 
     private fun handleShortcutIntent(intent: Intent?) {
         if (intent?.action == ACTION_TOGGLE_SHORTCUT) {
-            val appPrefs: AppPreferences = getKoin().get()
-            val routingMode = runBlocking { appPrefs.routingMode.first() }
+            val anyActive = AdBlockVpnService.isActiveOrStarting ||
+                RootProxyService.isActiveOrStarting ||
+                ShizukuProxyService.isActiveOrStarting
 
-            if (routingMode == AppPreferences.ROUTING_MODE_ROOT) {
-                if (RootProxyService.isRunning) {
-                    RootProxyService.stop(this)
-                } else {
-                    handleVpnToggle()
-                }
-            } else if (routingMode == AppPreferences.ROUTING_MODE_SHIZUKU) {
-                if (ShizukuProxyService.isRunning) {
-                    ShizukuProxyService.stop(this)
-                } else {
-                    handleVpnToggle()
-                }
+            if (anyActive) {
+                ServiceController.requestStop(this)
             } else {
-                if (AdBlockVpnService.isRunning) {
-                    val stopIntent = Intent(this, AdBlockVpnService::class.java).apply {
-                        action = AdBlockVpnService.ACTION_STOP
-                    }
-                    startService(stopIntent)
-                } else {
-                    handleVpnToggle()
-                }
+                handleVpnToggle()
             }
             // Clear the action so it doesn't re-trigger
             intent.action = null
@@ -265,25 +241,17 @@ class MainActivity : ComponentActivity() {
                     }
                 }
             } else if (routingMode == AppPreferences.ROUTING_MODE_SHIZUKU) {
-                if (!ShizukuManager.isBinderAlive()) {
+                if (!ShizukuManager.waitForBinder(timeoutMs = 800)) {
                     // Shizuku not running — fallback to Direct mode and request VPN permission
                     appPrefs.setRoutingMode(AppPreferences.ROUTING_MODE_DIRECT)
                     withContext(Dispatchers.Main) {
                         requestVpnPermission()
                     }
                 } else if (ShizukuManager.hasPermission()) {
-                    // Pre-flight probe: fail fast with the clear error dialog
-                    // instead of ever starting the service on a device whose
-                    // ROM/kernel denies shell iptables on every backend.
-                    if (ShizukuManager.probeNetfilterBlocked()) {
-                        ShizukuManager.pendingEnable = false
-                        ShizukuProxyService.reportIptablesBlocked()
-                    } else {
-                        ShizukuManager.pendingEnable = true
-                        withContext(Dispatchers.Main) {
-                            if (ShizukuProxyService.start(this@MainActivity)) {
-                                ShizukuManager.pendingEnable = false
-                            }
+                    ShizukuManager.pendingEnable = true
+                    withContext(Dispatchers.Main) {
+                        if (ShizukuProxyService.start(this@MainActivity)) {
+                            ShizukuManager.pendingEnable = false
                         }
                     }
                 } else {

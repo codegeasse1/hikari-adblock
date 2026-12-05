@@ -27,6 +27,8 @@ object IptablesManager {
     const val CHAIN = "BLOCKADS_DNS"
     private const val CHAIN_FILTER = "BLOCKADS_DOT"
     private const val LOCAL_DNS_PORT = 15353
+    private const val PREF_RESTORE = "hikari_net_restore"
+    private const val KEY_SAVED_PRIVATE_DNS_MODE = "saved_private_dns_mode"
 
     const val BIN_IPV4 = "iptables"
     const val BIN_IPV6 = "ip6tables"
@@ -158,35 +160,65 @@ object IptablesManager {
     }
 
     /**
+     * Save the user's current `private_dns_mode` before we disable it, so
+     * teardown restores their original preference instead of clobbering it.
+     */
+    fun savePrivateDnsModeIfNeeded(context: Context, currentModeProvider: () -> String?) {
+        val prefs = context.getSharedPreferences(PREF_RESTORE, Context.MODE_PRIVATE)
+        if (prefs.contains(KEY_SAVED_PRIVATE_DNS_MODE)) return
+        val mode = currentModeProvider()?.trim()?.lowercase()
+        val toSave = when (mode) {
+            "hostname", "opportunistic", "off" -> mode
+            else -> "opportunistic"
+        }
+        prefs.edit().putString(KEY_SAVED_PRIVATE_DNS_MODE, toSave).apply()
+    }
+
+    fun consumeSavedPrivateDnsMode(context: Context?): String {
+        if (context == null) return "opportunistic"
+        val prefs = context.getSharedPreferences(PREF_RESTORE, Context.MODE_PRIVATE)
+        val saved = prefs.getString(KEY_SAVED_PRIVATE_DNS_MODE, null)
+        if (saved != null) {
+            prefs.edit().remove(KEY_SAVED_PRIVATE_DNS_MODE).apply()
+            return saved
+        }
+        return "opportunistic"
+    }
+
+    /**
      * Build the teardown commands (shared by root mode and Shizuku mode):
-     * remove all Hikari AdBlock iptables chains and restore Private DNS.
+     * remove ALL Hikari AdBlock iptables chains (looping `-D` so duplicate
+     * jump rules can never survive and blackhole DNS) and restore Private DNS.
      *
      * @param bin The iptables binary to use (`iptables` or `iptables-nft`)
      * @param bin6 The ip6tables binary to use
      */
     fun buildTeardownCommands(
         bin: String = BIN_IPV4,
-        bin6: String = BIN_IPV6
-    ): List<String> = listOf(
-        // IPv4 nat chain
-        "$bin -t nat -D OUTPUT -j $CHAIN 2>/dev/null",
-        "$bin -t nat -F $CHAIN 2>/dev/null",
-        "$bin -t nat -X $CHAIN 2>/dev/null",
+        bin6: String = BIN_IPV6,
+        restorePrivateDnsMode: String? = "opportunistic"
+    ): List<String> = buildList {
+        // IPv4 nat chain (loop until every duplicate jump is removed)
+        add("while $bin -t nat -D OUTPUT -j $CHAIN 2>/dev/null; do :; done")
+        add("$bin -t nat -F $CHAIN 2>/dev/null")
+        add("$bin -t nat -X $CHAIN 2>/dev/null")
         // IPv4 filter chain (DoT blocking)
-        "$bin -t filter -D OUTPUT -j $CHAIN_FILTER 2>/dev/null",
-        "$bin -t filter -F $CHAIN_FILTER 2>/dev/null",
-        "$bin -t filter -X $CHAIN_FILTER 2>/dev/null",
+        add("while $bin -t filter -D OUTPUT -j $CHAIN_FILTER 2>/dev/null; do :; done")
+        add("$bin -t filter -F $CHAIN_FILTER 2>/dev/null")
+        add("$bin -t filter -X $CHAIN_FILTER 2>/dev/null")
         // IPv6 nat chain
-        "$bin6 -t nat -D OUTPUT -j $CHAIN 2>/dev/null",
-        "$bin6 -t nat -F $CHAIN 2>/dev/null",
-        "$bin6 -t nat -X $CHAIN 2>/dev/null",
+        add("while $bin6 -t nat -D OUTPUT -j $CHAIN 2>/dev/null; do :; done")
+        add("$bin6 -t nat -F $CHAIN 2>/dev/null")
+        add("$bin6 -t nat -X $CHAIN 2>/dev/null")
         // IPv6 filter chain (DoT blocking)
-        "$bin6 -t filter -D OUTPUT -j $CHAIN_FILTER 2>/dev/null",
-        "$bin6 -t filter -F $CHAIN_FILTER 2>/dev/null",
-        "$bin6 -t filter -X $CHAIN_FILTER 2>/dev/null",
-        // Restore Android Private DNS to automatic mode
-        "settings put global private_dns_mode opportunistic",
-    )
+        add("while $bin6 -t filter -D OUTPUT -j $CHAIN_FILTER 2>/dev/null; do :; done")
+        add("$bin6 -t filter -F $CHAIN_FILTER 2>/dev/null")
+        add("$bin6 -t filter -X $CHAIN_FILTER 2>/dev/null")
+        // Restore Android Private DNS mode when requested
+        if (restorePrivateDnsMode != null) {
+            add("settings put global private_dns_mode $restorePrivateDnsMode")
+        }
+    }
 
     /**
      * Apply iptables rules to redirect DNS traffic.
@@ -206,8 +238,13 @@ object IptablesManager {
         val uid = context.applicationInfo.uid
         Timber.d("Setting up iptables rules for UID=$uid, blockDoT=$blockDoT, whitelistUids=$whitelistUids")
 
-        // Always teardown first (idempotent)
-        teardownRules()
+        // Save original Private DNS mode before teardown/setup modifies it
+        savePrivateDnsModeIfNeeded(context) {
+            Shell.cmd("settings get global private_dns_mode").exec().out.firstOrNull()
+        }
+
+        // Always teardown chains first without toggling Private DNS unnecessarily
+        teardownRules(context = null, restorePrivateDns = false)
 
         // ══════════════════════════════════════════════════════════════
         // Step 0: Disable Android Private DNS + IPv4 nat/filter rules.
@@ -257,10 +294,11 @@ object IptablesManager {
      * Remove all Hikari AdBlock iptables rules and restore Private DNS.
      * Safe to call multiple times. Uses 2>/dev/null to suppress errors.
      */
-    fun teardownRules(): Boolean {
-        val commands = buildTeardownCommands()
+    fun teardownRules(context: Context? = null, restorePrivateDns: Boolean = true): Boolean {
+        val restoreMode = if (restorePrivateDns) consumeSavedPrivateDnsMode(context) else null
+        val commands = buildTeardownCommands(restorePrivateDnsMode = restoreMode)
         Shell.cmd(*commands.toTypedArray()).exec()
-        Timber.d("iptables teardown done, Private DNS restored")
+        Timber.d("iptables teardown done, restorePrivateDns=$restoreMode")
         return true
     }
 

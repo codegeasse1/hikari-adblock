@@ -90,7 +90,7 @@ class TrustedNetworkManager(
                     val trusted = appPrefs.getTrustedSsidsSnapshot()
                     if (!featureOn || trusted.isEmpty()) {
                         if (appPrefs.getPausedByTrustedSnapshot() &&
-                            !(AdBlockVpnService.isRunning || RootProxyService.isRunning)
+                            !(AdBlockVpnService.isActiveOrStarting || RootProxyService.isActiveOrStarting || ShizukuProxyService.isActiveOrStarting)
                         ) {
                             appPrefs.setPausedByTrusted(false)
                             cancelPausedNotification()
@@ -101,7 +101,9 @@ class TrustedNetworkManager(
 
                     val ssid = currentSsid(context)
                     val onTrusted = ssid != null && ssid in trusted
-                    val running = AdBlockVpnService.isRunning || RootProxyService.isRunning
+                    val running = AdBlockVpnService.isActiveOrStarting ||
+                        RootProxyService.isActiveOrStarting ||
+                        ShizukuProxyService.isActiveOrStarting
                     val pausedByUs = appPrefs.getPausedByTrustedSnapshot()
                     Timber.d("TrustedNet evaluate: ssid=$ssid trusted=$trusted onTrusted=$onTrusted running=$running pausedByUs=$pausedByUs")
 

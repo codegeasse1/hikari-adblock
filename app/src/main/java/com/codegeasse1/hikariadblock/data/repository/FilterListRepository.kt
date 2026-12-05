@@ -63,10 +63,38 @@ class FilterListRepository(
         File(context.filesDir, "remote_filters").mkdirs()
     }
 
-    private val whitelistedDomains = ConcurrentHashMap.newKeySet<String>()
-    private val customBlockDomains = ConcurrentHashMap.newKeySet<String>()
-    private val customAllowDomains = ConcurrentHashMap.newKeySet<String>()
-    private val youtubeAdDomains = ConcurrentHashMap.newKeySet<String>()
+    private val whitelistedDomainsLock = Any()
+
+    @Volatile
+    private var whitelistedDomains: Set<String> = emptySet()
+
+    @Volatile
+    private var customBlockDomains: Set<String> = emptySet()
+
+    @Volatile
+    private var customAllowDomains: Set<String> = emptySet()
+
+    @Volatile
+    private var youtubeAdDomains: Set<String> = emptySet()
+
+    private class CompiledMatcher(
+        val category: String,
+        val bloom: tunnel.BloomFilter?,
+        val trie: tunnel.MmapTrie
+    ) {
+        fun close() {
+            try { bloom?.close() } catch (_: Exception) {}
+            try { trie.close() } catch (_: Exception) {}
+        }
+    }
+
+    @Volatile
+    private var proxyMatchers: List<CompiledMatcher> = emptyList()
+
+    @Volatile
+    private var proxyMatcherActive: Boolean = false
+
+    private val proxyMatcherLock = Any()
 
     /**
      * Curated DNS-level YouTube ad blocklist. These are the ad-decision,
@@ -115,11 +143,7 @@ class FilterListRepository(
      * it live to the running Go engine — no restart required.
      */
     suspend fun setYoutubeAdBlocking(enabled: Boolean) {
-        if (enabled) {
-            youtubeAdDomains.addAll(YOUTUBE_AD_DOMAINS)
-        } else {
-            youtubeAdDomains.clear()
-        }
+        youtubeAdDomains = if (enabled) YOUTUBE_AD_DOMAINS.toSet() else emptySet()
         Timber.d("YouTube ad blocking ${if (enabled) "ENABLED" else "disabled"} (${youtubeAdDomains.size} domains)")
         try {
             recompileCosmeticCss()
@@ -127,6 +151,7 @@ class FilterListRepository(
         } catch (e: Exception) {
             Timber.e(e, "Failed to live-apply YouTube cosmetic rules")
         }
+        _filterVersionFlow.value = _filterVersionFlow.value + 1
     }
 
     private suspend fun recompileCosmeticCss() = withContext(Dispatchers.IO) {
@@ -136,6 +161,9 @@ class FilterListRepository(
     private val _domainCountFlow = MutableStateFlow(0)
     val domainCountFlow: StateFlow<Int> = _domainCountFlow.asStateFlow()
     val domainCount: Int get() = _domainCountFlow.value
+
+    private val _filterVersionFlow = MutableStateFlow(0L)
+    val filterVersionFlow: StateFlow<Long> = _filterVersionFlow.asStateFlow()
 
     fun getAdTriePath(): String = adTriePaths
     fun getSecurityTriePath(): String = securityTriePaths
@@ -152,6 +180,9 @@ class FilterListRepository(
         return if (file.exists() && file.length() > 0) file.absolutePath else null
     }
 
+    private fun normalizeDomain(domain: String): String =
+        domain.trim().trimEnd('.').lowercase()
+
     private inline fun checkDomainAndParents(
         domain: String,
         checker: (String) -> Boolean
@@ -167,44 +198,146 @@ class FilterListRepository(
     }
 
     fun isBlocked(domain: String): Boolean {
-        if (checkDomainAndParents(domain) { customAllowDomains.contains(it) }) return false
-        if (checkDomainAndParents(domain) { customBlockDomains.contains(it) }) return true
-        if (checkDomainAndParents(domain) { youtubeAdDomains.contains(it) }) return true
-        if (checkDomainAndParents(domain) { whitelistedDomains.contains(it) }) return false
+        val d = normalizeDomain(domain)
+        if (d.isEmpty()) return false
+        val allow = customAllowDomains
+        val whitelist = whitelistedDomains
+        if (checkDomainAndParents(d) { allow.contains(it) }) return false
+        if (checkDomainAndParents(d) { whitelist.contains(it) }) return false
+        val block = customBlockDomains
+        if (checkDomainAndParents(d) { block.contains(it) }) return true
+        val yt = youtubeAdDomains
+        if (checkDomainAndParents(d) { yt.contains(it) }) return true
         return false
     }
 
     fun hasCustomRule(domain: String): Long {
-        if (checkDomainAndParents(domain) { customAllowDomains.contains(it) }) return 0L
-        if (checkDomainAndParents(domain) { whitelistedDomains.contains(it) }) return 0L
-        if (checkDomainAndParents(domain) { customBlockDomains.contains(it) }) return 1L
-        if (checkDomainAndParents(domain) { youtubeAdDomains.contains(it) }) return 1L
+        val d = normalizeDomain(domain)
+        if (d.isEmpty()) return -1L
+        val allow = customAllowDomains
+        val whitelist = whitelistedDomains
+        if (checkDomainAndParents(d) { allow.contains(it) }) return 0L
+        if (checkDomainAndParents(d) { whitelist.contains(it) }) return 0L
+        val block = customBlockDomains
+        if (checkDomainAndParents(d) { block.contains(it) }) return 1L
+        val yt = youtubeAdDomains
+        if (checkDomainAndParents(d) { yt.contains(it) }) return 1L
         return -1L
     }
 
     fun getBlockReason(domain: String): String {
-        if (checkDomainAndParents(domain) { customAllowDomains.contains(it) }) return ""
-        if (checkDomainAndParents(domain) { customBlockDomains.contains(it) }) return BLOCK_REASON_CUSTOM_RULE
-        if (checkDomainAndParents(domain) { youtubeAdDomains.contains(it) }) return BLOCK_REASON_YOUTUBE_ADS
-        if (checkDomainAndParents(domain) { whitelistedDomains.contains(it) }) return ""
+        val d = normalizeDomain(domain)
+        if (d.isEmpty()) return ""
+        val allow = customAllowDomains
+        val whitelist = whitelistedDomains
+        if (checkDomainAndParents(d) { allow.contains(it) }) return ""
+        if (checkDomainAndParents(d) { whitelist.contains(it) }) return ""
+        val block = customBlockDomains
+        if (checkDomainAndParents(d) { block.contains(it) }) return BLOCK_REASON_CUSTOM_RULE
+        val yt = youtubeAdDomains
+        if (checkDomainAndParents(d) { yt.contains(it) }) return BLOCK_REASON_YOUTUBE_ADS
         return ""
     }
 
     suspend fun loadCustomRules() {
         val blockDomains = customDnsRuleDao.getBlockDomains()
         val allowDomains = customDnsRuleDao.getAllowDomains()
-        customBlockDomains.clear()
-        customBlockDomains.addAll(blockDomains.map { it.lowercase() })
-        customAllowDomains.clear()
-        customAllowDomains.addAll(allowDomains.map { it.lowercase() })
+        customBlockDomains = blockDomains.asSequence()
+            .map { normalizeDomain(it) }
+            .filter { it.isNotEmpty() }
+            .toHashSet()
+        customAllowDomains = allowDomains.asSequence()
+            .map { normalizeDomain(it) }
+            .filter { it.isNotEmpty() }
+            .toHashSet()
         Timber.d("Loaded ${customBlockDomains.size} block + ${customAllowDomains.size} allow custom rules")
     }
 
     suspend fun loadWhitelist() {
         val domains = whitelistDomainDao.getAllDomains()
-        whitelistedDomains.clear()
-        whitelistedDomains.addAll(domains.map { it.lowercase() })
+        whitelistedDomains = domains.asSequence()
+            .map { normalizeDomain(it) }
+            .filter { it.isNotEmpty() }
+            .toHashSet()
         Timber.d("Loaded ${whitelistedDomains.size} whitelisted domains")
+    }
+
+    /**
+     * Load mmap'd tries and bloom filters for direct Kotlin-side evaluation
+     * (used by Shizuku HTTP Proxy mode). Safe to call repeatedly.
+     */
+    fun activateProxyMatchers() {
+        proxyMatcherActive = true
+        reloadProxyMatchersInternal()
+    }
+
+    fun releaseProxyMatchers() {
+        proxyMatcherActive = false
+        synchronized(proxyMatcherLock) {
+            val old = proxyMatchers
+            proxyMatchers = emptyList()
+            old.forEach { it.close() }
+        }
+    }
+
+    private fun reloadProxyMatchersInternal() {
+        synchronized(proxyMatcherLock) {
+            val newMatchers = mutableListOf<CompiledMatcher>()
+            fun loadCategory(trieCsv: String, bloomCsv: String, category: String) {
+                if (trieCsv.isEmpty()) return
+                val tries = trieCsv.split(',').filter { it.isNotEmpty() }
+                val blooms = bloomCsv.split(',')
+                for (i in tries.indices) {
+                    try {
+                        val trie = tunnel.Tunnel.loadMmapTrie(tries[i])
+                        val bloomPath = blooms.getOrNull(i)?.takeIf { it.isNotEmpty() }
+                        val bloom = bloomPath?.let {
+                            try { tunnel.Tunnel.loadBloomFilter(it) } catch (_: Exception) { null }
+                        }
+                        newMatchers.add(CompiledMatcher(category, bloom, trie))
+                    } catch (e: Exception) {
+                        Timber.w(e, "Failed to load proxy matcher for ${tries[i]}")
+                    }
+                }
+            }
+            loadCategory(adTriePaths, adBloomPaths, FilterList.CATEGORY_AD)
+            loadCategory(securityTriePaths, securityBloomPaths, FilterList.CATEGORY_SECURITY)
+            val old = proxyMatchers
+            proxyMatchers = newMatchers
+            old.forEach { it.close() }
+            Timber.d("Loaded ${newMatchers.size} proxy filter matchers")
+        }
+    }
+
+    /**
+     * Full domain check for Shizuku HTTP Proxy mode: checks custom allow/whitelist,
+     * custom block, YouTube ads, and all enabled filter list tries/bloom filters.
+     * Returns Pair(isBlocked, blockReason).
+     */
+    fun evaluateDomainForProxy(domain: String): Pair<Boolean, String> {
+        val d = normalizeDomain(domain)
+        if (d.isEmpty()) return false to ""
+
+        val custom = hasCustomRule(d)
+        if (custom == 0L) return false to ""
+        if (custom == 1L) return true to getBlockReason(d)
+
+        for (matcher in proxyMatchers) {
+            try {
+                val maybeHit = matcher.bloom == null || matcher.bloom.mightContainDomainOrParent(d)
+                if (maybeHit && matcher.trie.containsOrParent(d)) {
+                    val reason = if (matcher.category == FilterList.CATEGORY_SECURITY) {
+                        BLOCK_REASON_SECURITY
+                    } else {
+                        BLOCK_REASON_FILTER_LIST
+                    }
+                    return true to reason
+                }
+            } catch (e: Exception) {
+                Timber.w(e, "Proxy matcher error for $d")
+            }
+        }
+        return false to ""
     }
 
     // ────────────────────────────────────────────────────────────────────
@@ -383,7 +516,9 @@ class FilterListRepository(
                     adBloomPaths = ""
                     securityBloomPaths = ""
                     File(context.filesDir, "$CACHE_DIR/cosmetic_rules.css").delete()
+                    if (proxyMatcherActive) reloadProxyMatchersInternal()
                     _domainCountFlow.value = 0
+                    _filterVersionFlow.value = _filterVersionFlow.value + 1
                     return@withContext Result.success(0)
                 }
 
@@ -430,8 +565,10 @@ class FilterListRepository(
 
                 compileCosmeticRules(enabledLists)
                 compileScriptletRules(enabledLists)
+                if (proxyMatcherActive) reloadProxyMatchersInternal()
 
                 _domainCountFlow.value = totalCount
+                _filterVersionFlow.value = _filterVersionFlow.value + 1
                 val elapsed = System.currentTimeMillis() - startTime
                 Timber.d("Filter paths loaded in ${elapsed}ms, totalRules=$totalCount")
                 Result.success(totalCount)

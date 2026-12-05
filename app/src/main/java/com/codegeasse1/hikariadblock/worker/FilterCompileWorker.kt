@@ -143,9 +143,8 @@ class FilterCompileWorker(
             File(remoteFilterDir, "$filterId.trie").let { tempTrie.copyTo(it, overwrite = true) }
             File(remoteFilterDir, "$filterId.bloom").let { tempBloom.copyTo(it, overwrite = true) }
 
-            // Reload engine
+            // Reload engine (live via filterVersionFlow)
             filterRepo.loadAllEnabledFilters()
-            ServiceController.requestRestart(applicationContext)
 
             showResultNotification(name, true, "$ruleCount rules compiled")
             Timber.d("FilterCompileWorker: done, $ruleCount rules")

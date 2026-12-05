@@ -32,9 +32,12 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.drop
 import org.koin.java.KoinJavaComponent.getKoin
 import timber.log.Timber
 
@@ -79,6 +82,10 @@ class ShizukuProxyService : Service() {
         val state: kotlinx.coroutines.flow.StateFlow<VpnState> = _state.asStateFlow()
 
         val isRunning: Boolean get() = _state.value == VpnState.RUNNING
+        val isActiveOrStarting: Boolean
+            get() = _state.value == VpnState.RUNNING ||
+                _state.value == VpnState.STARTING ||
+                _state.value == VpnState.RESTARTING
 
         @Volatile
         var startTimestamp: Long = 0L
@@ -148,7 +155,7 @@ class ShizukuProxyService : Service() {
          */
         fun requestRestart(context: Context) {
             val s = _state.value
-            if (s == VpnState.RUNNING || s == VpnState.RESTARTING) {
+            if (s == VpnState.RUNNING || s == VpnState.RESTARTING || s == VpnState.STARTING) {
                 val intent = Intent(context, ShizukuProxyService::class.java).apply {
                     action = ACTION_RESTART
                 }
@@ -157,10 +164,13 @@ class ShizukuProxyService : Service() {
         }
     }
 
+    private enum class ShizukuBackendMode { NONE, NETFILTER, HTTP_PROXY }
+
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var watchdogJob: Job? = null
     private var startWatchdogJob: Job? = null
     private var notificationUpdateJob: Job? = null
+    private var startJob: Job? = null
     private var retryManager = VpnRetryManager(maxRetries = 10, maxDelayMs = 60000L)
 
     @Volatile
@@ -173,6 +183,15 @@ class ShizukuProxyService : Service() {
     private lateinit var customDnsRuleDao: CustomDnsRuleDao
     private lateinit var appNameResolver: AppNameResolver
     private lateinit var goTunnelAdapter: GoTunnelAdapter
+    private val dnsFrontendProxy = LocalDnsFrontendProxy(listenPort = 15353, upstreamPort = 15354)
+    private var httpProxyServer: ShizukuHttpProxyServer? = null
+
+    @Volatile
+    private var activeMode: ShizukuBackendMode = ShizukuBackendMode.NONE
+
+    @Volatile
+    private var httpProxyPort: Int = 0
+
     @Volatile
     private var firewallManager: FirewallManager? = null
 
@@ -185,6 +204,12 @@ class ShizukuProxyService : Service() {
     // Kept as a field so the watchdog re-applies the same rules (#150).
     @Volatile
     private var whitelistedUids: List<Int> = emptyList()
+
+    @Volatile
+    private var whitelistedAppsSnapshot: Set<String> = emptySet()
+
+    @Volatile
+    private var safeSearchSnapshot: Boolean = false
 
     @Volatile
     private var isRecordDnsLogsEnabled = true
@@ -204,6 +229,11 @@ class ShizukuProxyService : Service() {
                 isRecordDnsLogsEnabled = enabled
             }
         }
+        serviceScope.launch {
+            appPrefs.safeSearchEnabled.collect { enabled ->
+                safeSearchSnapshot = enabled
+            }
+        }
 
         appNameResolver = AppNameResolver(this)
         goTunnelAdapter = GoTunnelAdapter(
@@ -214,51 +244,96 @@ class ShizukuProxyService : Service() {
             appNameResolver = appNameResolver,
             firewallManagerProvider = { firewallManager },
             recordLogProvider = { isRecordDnsLogsEnabled },
+            clientPortTranslator = { port -> dnsFrontendProxy.resolveOriginalClientPort(port) },
+        )
+        httpProxyServer = ShizukuHttpProxyServer(
+            context = this,
+            filterRepo = filterRepo,
+            dnsLogDao = dnsLogDao,
+            scope = serviceScope,
+            whitelistedAppsProvider = { whitelistedAppsSnapshot },
+            firewallManagerProvider = { firewallManager },
+            recordLogProvider = { isRecordDnsLogsEnabled },
+            safeSearchProvider = { safeSearchSnapshot },
         )
         observeLiveRuleChanges()
         Timber.d("ShizukuProxyService created")
     }
 
     /**
-     * Live-refresh the Go engine's in-memory rule structures when
-     * whitelist/blacklist/custom-rule/firewall/app-whitelist data changes,
-     * so edits apply instantly in Shizuku mode too (no restart needed).
+     * Live-refresh the active engine's in-memory rule structures when
+     * whitelist/blacklist/custom-rule/firewall/app-whitelist/filter data
+     * changes, so edits apply instantly in Shizuku mode too (no restart needed).
      */
     private fun observeLiveRuleChanges() {
         serviceScope.launch {
-            whitelistDomainDao.getAll().collectLatest { filterRepo.loadWhitelist() }
+            whitelistDomainDao.getAll().drop(1).collectLatest { filterRepo.loadWhitelist() }
         }
         serviceScope.launch {
-            customDnsRuleDao.getAllFlow().collectLatest { filterRepo.loadCustomRules() }
+            customDnsRuleDao.getAllFlow().drop(1).collectLatest {
+                filterRepo.loadCustomRules()
+                if (activeMode == ShizukuBackendMode.HTTP_PROXY) {
+                    httpProxyServer?.closeConnectionsForNewlyBlockedDomains()
+                }
+            }
         }
         serviceScope.launch {
-            firewallRuleDao.getAll().collectLatest { firewallManager?.loadRules() }
+            firewallRuleDao.getAll().drop(1).collectLatest {
+                firewallManager?.loadRules()
+                if (activeMode == ShizukuBackendMode.HTTP_PROXY) {
+                    httpProxyServer?.closeConnectionsForFirewallChange()
+                }
+            }
         }
         serviceScope.launch {
-            appPrefs.firewallEnabled.collectLatest { enabled ->
-                if (enabled && _state.value == VpnState.RUNNING && firewallManager == null) {
-                    val fw = FirewallManager(this@ShizukuProxyService, firewallRuleDao)
-                    fw.loadRules()
-                    firewallManager = fw
+            filterRepo.filterVersionFlow.drop(1).collectLatest {
+                if (_state.value == VpnState.RUNNING) {
+                    if (activeMode == ShizukuBackendMode.NETFILTER) {
+                        goTunnelAdapter.updateTries()
+                        goTunnelAdapter.updateCosmeticRules()
+                    } else if (activeMode == ShizukuBackendMode.HTTP_PROXY) {
+                        httpProxyServer?.closeConnectionsForNewlyBlockedDomains()
+                    }
+                }
+            }
+        }
+        serviceScope.launch {
+            appPrefs.firewallEnabled.drop(1).collectLatest { enabled ->
+                if (enabled && _state.value == VpnState.RUNNING) {
+                    if (firewallManager == null) {
+                        val fw = FirewallManager(this@ShizukuProxyService, firewallRuleDao)
+                        fw.loadRules()
+                        firewallManager = fw
+                    }
+                    if (activeMode == ShizukuBackendMode.HTTP_PROXY) {
+                        httpProxyServer?.closeConnectionsForFirewallChange()
+                    }
                 } else if (!enabled) {
                     firewallManager = null
                 }
             }
         }
-        // App whitelist in Root mode is enforced by iptables UIDs — re-apply
-        // automatically on change with a proxy restart (no manual action).
-        var lastApplied: Set<String>? = null
+        // App whitelist changes apply immediately:
+        // - In HTTP proxy mode: just swap the in-memory set (0ms).
+        // - In Netfilter mode: swap ONLY the iptables UID rules without restarting Go.
         serviceScope.launch {
-            appPrefs.whitelistedApps.collectLatest { apps ->
-                if (lastApplied == null) {
-                    lastApplied = apps
-                    return@collectLatest
-                }
-                if (apps != lastApplied) {
-                    lastApplied = apps
-                    delay(400)
-                    if (_state.value == VpnState.RUNNING) {
-                        restartProxy()
+            appPrefs.whitelistedApps.drop(1).collectLatest { apps ->
+                whitelistedAppsSnapshot = apps
+                delay(200)
+                if (_state.value == VpnState.RUNNING) {
+                    if (activeMode == ShizukuBackendMode.NETFILTER) {
+                        val newUids = apps.mapNotNull { pkg ->
+                            try {
+                                packageManager.getApplicationInfo(pkg, 0).uid
+                            } catch (_: Exception) {
+                                null
+                            }
+                        }.distinct()
+                        whitelistedUids = newUids
+                        ShizukuManager.setupRules(this@ShizukuProxyService, whitelistUids = newUids)
+                    } else if (activeMode == ShizukuBackendMode.HTTP_PROXY) {
+                        httpProxyServer?.closeConnectionsForNewlyBlockedDomains()
+                        httpProxyServer?.closeConnectionsForFirewallChange()
                     }
                 }
             }
@@ -313,34 +388,20 @@ class ShizukuProxyService : Service() {
         // Hard safety net so the UI can never sit on "Connecting…" forever.
         startStartWatchdog(startedFromBoot)
 
-        serviceScope.launch {
+        startJob?.cancel()
+        startJob = serviceScope.launch {
             try {
-                // 0. Fast-fail pre-flight probe. Callers already probe before
-                // starting us, but if we were started by an older path (or the
-                // probe raced a ROM that just changed its policy) detect the
-                // blocked netfilter here too, on this background thread, before
-                // spending a single network call on filters. One cheap command
-                // tells us whether every backend is denied.
-                if (ShizukuManager.isBinderAlive() &&
-                    ShizukuManager.hasPermission() &&
-                    ShizukuManager.probeNetfilterBlocked()
-                ) {
-                    Timber.e("Pre-flight probe: device blocks shell iptables on all backends")
-                    stopProxy()
-                    showIptablesBlockedNotification()
-                    _iptablesBlocked.value = true
-                    return@launch
-                }
-
                 // 1. Load filters (same as VPN mode). Bounded so a slow or
                 // offline network can't leave us stuck in STARTING forever.
                 val filterLoadOk = withTimeoutOrNull(FILTER_LOAD_TIMEOUT_MS) {
                     filterRepo.loadWhitelist()
                     filterRepo.loadCustomRules()
                     filterRepo.setYoutubeAdBlocking(appPrefs.youtubeAdBlockEnabled.first())
-                    // seedDefaultsIfNeeded() already performs the remote
-                    // filter sync — don't fetch it a second time here.
-                    filterRepo.seedDefaultsIfNeeded()
+                    if (filterRepo.domainCount == 0) {
+                        filterRepo.seedDefaultsIfNeeded()
+                    } else {
+                        serviceScope.launch { filterRepo.fetchAndSyncRemoteFilterLists() }
+                    }
                     val result = filterRepo.loadAllEnabledFilters()
                     Timber.d("Filters loaded for Shizuku mode: ${result.getOrDefault(0)} domains")
                     true
@@ -349,12 +410,15 @@ class ShizukuProxyService : Service() {
                     Timber.w("Filter loading exceeded ${FILTER_LOAD_TIMEOUT_MS}ms — continuing with cached filters")
                 }
 
+                if (_state.value != VpnState.STARTING) return@launch
+
                 // 2. Setup engine parameters
                 val protocol = appPrefs.dnsProtocol.first().name
                 val primary = appPrefs.upstreamDns.first()
                 val fallback = appPrefs.fallbackDns.first()
                 val dohUrl = appPrefs.dohUrl.first()
                 val safeSearch = appPrefs.safeSearchEnabled.first()
+                safeSearchSnapshot = safeSearch
                 val youtubeSafe = appPrefs.youtubeRestrictedMode.first()
                 val responseType = appPrefs.dnsResponseType.first()
 
@@ -373,11 +437,9 @@ class ShizukuProxyService : Service() {
                     firewallManager = null
                 }
 
-                // Resolve whitelisted apps to UIDs so iptables skips their
-                // DNS — Root-mode equivalent of VPN mode's
-                // addDisallowedApplication. Without this the whitelist had
-                // no effect at all in Shizuku mode (#150).
-                whitelistedUids = appPrefs.getWhitelistedAppsSnapshot().mapNotNull { pkg ->
+                val appsSnapshot = appPrefs.getWhitelistedAppsSnapshot()
+                whitelistedAppsSnapshot = appsSnapshot
+                whitelistedUids = appsSnapshot.mapNotNull { pkg ->
                     try {
                         packageManager.getApplicationInfo(pkg, 0).uid
                     } catch (e: Exception) {
@@ -386,69 +448,79 @@ class ShizukuProxyService : Service() {
                     }
                 }.distinct()
 
-                // 3. Retry loop for Standalone mode and IPTables setup
-                // Shizuku can take a moment to come up on boot — keep trying
-                // within the retry budget.
-                //
-                // If the enable flow started us *before* showing the Shizuku
-                // grant dialog (to dodge Android 12+'s background FGS-start
-                // restriction), the dialog may still be on screen — wait for
-                // the grant here instead of failing the whole start.
+                // 3. Wait for Shizuku permission if grant dialog is open
                 if (ShizukuManager.isBinderAlive() && !ShizukuManager.hasPermission()) {
                     Timber.d("Waiting up to ${PERMISSION_WAIT_MS}ms for Shizuku permission grant")
                     ShizukuManager.waitForPermissionGrant(PERMISSION_WAIT_MS)
                 }
 
                 var proxyStarted = false
-                // When the device blocks shell netfilter access on every
-                // backend, retrying is pointless — bail out immediately with a
-                // clear, actionable error instead of looping 10 times.
-                // Post-grant pre-flight probe: now that the Shizuku permission
-                // may have just been granted, one cheap command tells us
-                // whether netfilter is denied — fail fast instead of burning
-                // through the entire retry budget first.
-                var iptablesBlocked = ShizukuManager.isBinderAlive() &&
-                    ShizukuManager.hasPermission() &&
-                    ShizukuManager.probeNetfilterBlocked()
-                if (iptablesBlocked) {
-                    Timber.e("Post-grant probe: device blocks shell iptables on all backends")
-                }
-                while (!proxyStarted && !iptablesBlocked && retryManager.shouldRetry()) {
-                    // Shizuku must be running and permission granted for
-                    // shell-level iptables. Both are re-checked on every
-                    // retry (Shizuku can be restarted mid-attempt).
+                var allBackendsBlocked = false
+                while (!proxyStarted && !allBackendsBlocked && _state.value == VpnState.STARTING && retryManager.shouldRetry()) {
                     if (!ShizukuManager.isBinderAlive()) {
                         Timber.w("Shizuku binder not alive yet")
                     } else if (!ShizukuManager.hasPermission()) {
                         Timber.w("Shizuku permission not granted")
                     } else {
-                        // Block (background thread) until the binder is fully
-                        // received — the very first call triggers the provider.
                         ShizukuManager.waitForBinder()
-                        val engineStarted = goTunnelAdapter.startStandalone(port = 15353)
-                        if (engineStarted) {
-                            when (ShizukuManager.setupRules(this@ShizukuProxyService, whitelistUids = whitelistedUids)) {
-                                ShizukuManager.SetupResult.SUCCESS -> proxyStarted = true
-                                ShizukuManager.SetupResult.BLOCKED -> {
-                                    // ROM denies shell-level iptables/nft entirely.
-                                    iptablesBlocked = true
-                                    goTunnelAdapter.stop()
+
+                        // Prefer netfilter (iptables/nft) if Shizuku has root/Sui privilege;
+                        // on standard non-root ADB Shizuku, automatically fall back to
+                        // local HTTP/HTTPS proxy via `settings put global http_proxy`
+                        // (no root, no VPN icon, works in background).
+                        val canUseNetfilter = !ShizukuManager.probeNetfilterBlocked()
+                        if (canUseNetfilter) {
+                            val engineStarted = goTunnelAdapter.startStandalone(port = 15354)
+                            val frontendStarted = engineStarted && dnsFrontendProxy.start()
+                            if (frontendStarted) {
+                                when (ShizukuManager.setupRules(this@ShizukuProxyService, whitelistUids = whitelistedUids)) {
+                                    ShizukuManager.SetupResult.SUCCESS -> {
+                                        activeMode = ShizukuBackendMode.NETFILTER
+                                        proxyStarted = true
+                                    }
+                                    ShizukuManager.SetupResult.BLOCKED,
+                                    ShizukuManager.SetupResult.FAILED -> {
+                                        dnsFrontendProxy.stop()
+                                        goTunnelAdapter.stop()
+                                    }
                                 }
-                                ShizukuManager.SetupResult.FAILED -> {
-                                    goTunnelAdapter.stop() // stop engine if iptables fails
+                            } else if (engineStarted) {
+                                goTunnelAdapter.stop()
+                            }
+                        }
+
+                        if (!proxyStarted) {
+                            filterRepo.activateProxyMatchers()
+                            val port = httpProxyServer?.start(ShizukuHttpProxyServer.DEFAULT_PORT) ?: 0
+                            if (port > 0 && ShizukuManager.setHttpProxy("127.0.0.1", port)) {
+                                httpProxyPort = port
+                                activeMode = ShizukuBackendMode.HTTP_PROXY
+                                proxyStarted = true
+                                Timber.d("Shizuku non-root HTTP proxy active on 127.0.0.1:$port")
+                            } else {
+                                httpProxyServer?.stop()
+                                filterRepo.releaseProxyMatchers()
+                                if (canUseNetfilter.not()) {
+                                    // Netfilter blocked AND settings put global http_proxy failed
+                                    allBackendsBlocked = true
                                 }
                             }
                         }
                     }
 
-                    if (!proxyStarted && !iptablesBlocked && retryManager.shouldRetry()) {
-                         Timber.w("Shizuku establishment failed, retrying... (${retryManager.getRetryCount()}/${retryManager.getMaxRetries()})")
-                         retryManager.waitForRetry()
+                    if (!proxyStarted && !allBackendsBlocked && _state.value == VpnState.STARTING && retryManager.shouldRetry()) {
+                        Timber.w("Shizuku establishment failed, retrying... (${retryManager.getRetryCount()}/${retryManager.getMaxRetries()})")
+                        retryManager.waitForRetry()
                     }
                 }
 
-                if (iptablesBlocked) {
-                    Timber.e("Shizuku mode unavailable: device blocks shell iptables on all backends")
+                if (_state.value != VpnState.STARTING) {
+                    teardownActiveBackend()
+                    return@launch
+                }
+
+                if (allBackendsBlocked) {
+                    Timber.e("Shizuku mode unavailable: device blocks both netfilter and global proxy")
                     stopProxy()
                     showIptablesBlockedNotification()
                     _iptablesBlocked.value = true
@@ -464,25 +536,19 @@ class ShizukuProxyService : Service() {
 
                 retryManager.reset()
 
-                // Start the background /proc/net/udp snapshotter. The
-                // engine's AppResolver reads from this snapshot instead
-                // of doing an inline shell call per DNS query — needed
-                // because iptables REDIRECT breaks getConnectionOwnerUid
-                // and short-lived DNS sockets close before any on-demand
-                // /proc/net read could see them.
-                appNameResolver.startSnapshotter(serviceScope)
-
                 startWatchdogJob?.cancel()
                 _state.value = VpnState.RUNNING
+                appPrefs.setVpnEnabled(true)
                 ShizukuManager.pendingEnable = false
                 if (!preserveUptimeOnRestart || startTimestamp == 0L) {
                     startTimestamp = System.currentTimeMillis()
                 }
                 preserveUptimeOnRestart = false
-                Timber.d("Shizuku mode active — DNS traffic redirected to :15353")
+                Timber.d("Shizuku mode active (backend=$activeMode)")
 
                 updateNotification()
                 startNotificationUpdates()
+                com.codegeasse1.hikariadblock.widget.AdBlockWidgetProvider.sendUpdateBroadcast(this@ShizukuProxyService)
 
                 // 4. Start watchdog
                 startWatchdog()
@@ -491,37 +557,68 @@ class ShizukuProxyService : Service() {
                 throw e
             } catch (e: Exception) {
                 Timber.e(e, "Failed to start Shizuku mode")
-                // stopProxy() resets _state to STOPPED (fixes the bug where a
-                // failed start left the UI stuck on "Connecting…" forever).
-                stopProxy()
-                showStartFailedNotification()
+                if (_state.value != VpnState.STOPPING && _state.value != VpnState.STOPPED) {
+                    stopProxy()
+                    showStartFailedNotification()
+                }
             }
         }
     }
 
+    private fun teardownActiveBackend(restorePrivateDns: Boolean = true) {
+        when (activeMode) {
+            ShizukuBackendMode.HTTP_PROXY -> {
+                ShizukuManager.clearHttpProxy()
+                httpProxyServer?.stop()
+                filterRepo.releaseProxyMatchers()
+                httpProxyPort = 0
+            }
+            ShizukuBackendMode.NETFILTER -> {
+                ShizukuManager.teardownRules(this@ShizukuProxyService, restorePrivateDns = restorePrivateDns)
+                dnsFrontendProxy.stop()
+                goTunnelAdapter.stop()
+            }
+            ShizukuBackendMode.NONE -> {
+                if (ShizukuManager.isOurHttpProxyConfigured(this@ShizukuProxyService)) {
+                    ShizukuManager.clearHttpProxy()
+                }
+                httpProxyServer?.stop()
+                filterRepo.releaseProxyMatchers()
+                dnsFrontendProxy.stop()
+                goTunnelAdapter.stop()
+            }
+        }
+        activeMode = ShizukuBackendMode.NONE
+    }
+
     private fun stopProxy(showPausedNotification: Boolean = false) {
-        Timber.d("Stopping Shizuku mode")
+        if (_state.value == VpnState.STOPPING) return
+        Timber.d("Stopping Shizuku mode (activeMode=$activeMode)")
         _state.value = VpnState.STOPPING
+        startJob?.cancel()
         watchdogJob?.cancel()
         startWatchdogJob?.cancel()
         stopNotificationUpdates()
         appNameResolver.stopSnapshotter()
 
-        // Teardown iptables rules (critical — prevents internet loss)
-        ShizukuManager.teardownRules()
+        serviceScope.launch(Dispatchers.IO + NonCancellable) {
+            appPrefs.setVpnEnabled(false)
+            teardownActiveBackend(restorePrivateDns = true)
 
-        // Stop Go engine
-        goTunnelAdapter.stop()
-
-        _state.value = VpnState.STOPPED
-        startTimestamp = 0L
-        if (showPausedNotification) {
-            stopForeground(STOP_FOREGROUND_DETACH)
-            showPausedNotification()
-        } else {
-            stopForeground(STOP_FOREGROUND_REMOVE)
+            withContext(Dispatchers.Main) {
+                if (_state.value != VpnState.STOPPING) return@withContext
+                _state.value = VpnState.STOPPED
+                startTimestamp = 0L
+                if (showPausedNotification) {
+                    stopForeground(STOP_FOREGROUND_DETACH)
+                    showPausedNotification()
+                } else {
+                    stopForeground(STOP_FOREGROUND_REMOVE)
+                }
+                com.codegeasse1.hikariadblock.widget.AdBlockWidgetProvider.sendUpdateBroadcast(this@ShizukuProxyService)
+                stopSelf()
+            }
         }
-        stopSelf()
     }
 
     private fun pauseProxy() {
@@ -553,19 +650,16 @@ class ShizukuProxyService : Service() {
         _state.value = VpnState.RESTARTING
         Timber.d("Restarting Shizuku to apply new settings")
 
+        startJob?.cancel()
         watchdogJob?.cancel()
         stopNotificationUpdates()
         appNameResolver.stopSnapshotter()
 
         serviceScope.launch(Dispatchers.IO) {
-            // Stop Go engine
-            goTunnelAdapter.stop()
-
-            // Teardown iptables
-            ShizukuManager.teardownRules()
+            teardownActiveBackend(restorePrivateDns = false)
 
             // Brief delay to let resources clean up
-            delay(1000L)
+            delay(200L)
 
             // Restart
             preserveUptimeOnRestart = true
@@ -588,8 +682,8 @@ class ShizukuProxyService : Service() {
             delay(budgetMs)
             if (_state.value == VpnState.STARTING) {
                 Timber.e("Start watchdog tripped after ${budgetMs}ms — forcing STOPPED")
-                ShizukuManager.teardownRules()
-                goTunnelAdapter.stop()
+                startJob?.cancel()
+                teardownActiveBackend(restorePrivateDns = true)
                 _state.value = VpnState.STOPPED
                 startTimestamp = 0L
                 stopForeground(STOP_FOREGROUND_DETACH)
@@ -608,40 +702,55 @@ class ShizukuProxyService : Service() {
         watchdogJob = serviceScope.launch {
             while (isActive && _state.value == VpnState.RUNNING) {
                 delay(10_000)
-                // TODO: Check Go engine health
-                // if (!goEngine.isRunning()) {
-                //     Timber.w("Go engine died — tearing down iptables")
-                //     ShizukuManager.teardownRules()
-                //     isRunning = false
-                //     stopSelf()
-                //     break
-                // }
-
-                // For now, check if iptables rules are still active
-                if (!ShizukuManager.isActive()) {
-                    Timber.w("iptables rules disappeared — re-applying")
-                    ShizukuManager.setupRules(this@ShizukuProxyService, whitelistUids = whitelistedUids)
+                when (activeMode) {
+                    ShizukuBackendMode.NETFILTER -> {
+                        if (!ShizukuManager.isActive()) {
+                            Timber.w("iptables rules disappeared — re-applying")
+                            ShizukuManager.setupRules(this@ShizukuProxyService, whitelistUids = whitelistedUids)
+                        }
+                    }
+                    ShizukuBackendMode.HTTP_PROXY -> {
+                        val srv = httpProxyServer
+                        if (srv == null || !srv.isAlive()) {
+                            val newPort = srv?.start(ShizukuHttpProxyServer.DEFAULT_PORT) ?: 0
+                            if (newPort > 0) {
+                                httpProxyPort = newPort
+                                ShizukuManager.setHttpProxy("127.0.0.1", newPort)
+                            }
+                        } else if (httpProxyPort > 0 && !ShizukuManager.isHttpProxyActive(httpProxyPort)) {
+                            Timber.w("global http_proxy disappeared — re-applying :$httpProxyPort")
+                            ShizukuManager.setHttpProxy("127.0.0.1", httpProxyPort)
+                        }
+                    }
+                    ShizukuBackendMode.NONE -> Unit
                 }
             }
         }
     }
 
     override fun onDestroy() {
-        Timber.d("ShizukuProxyService onDestroy — teardown iptables")
+        Timber.d("ShizukuProxyService onDestroy")
+        val neededTeardown = _state.value != VpnState.STOPPED
         _state.value = VpnState.STOPPED
         startTimestamp = 0L
+        startJob?.cancel()
         watchdogJob?.cancel()
         startWatchdogJob?.cancel()
         stopNotificationUpdates()
         if (::appNameResolver.isInitialized) appNameResolver.stopSnapshotter()
-        ShizukuManager.teardownRules()
+        if (neededTeardown) {
+            teardownActiveBackend(restorePrivateDns = true)
+        } else {
+            httpProxyServer?.stop()
+            dnsFrontendProxy.stop()
+        }
         serviceScope.cancel()
         super.onDestroy()
     }
 
     override fun onTaskRemoved(rootIntent: Intent?) {
-        Timber.d("ShizukuProxyService onTaskRemoved — teardown iptables")
-        ShizukuManager.teardownRules()
+        Timber.d("ShizukuProxyService onTaskRemoved — teardown active backend")
+        teardownActiveBackend(restorePrivateDns = true)
         super.onTaskRemoved(rootIntent)
     }
 

@@ -246,6 +246,7 @@ val appModule = module {
         DomainRulesViewModel(
             whitelistDomainDao = get(),
             customDnsRuleDao = get(),
+            filterRepo = get(),
             application = androidApplication()
         )
     }

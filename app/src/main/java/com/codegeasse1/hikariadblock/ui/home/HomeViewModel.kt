@@ -15,6 +15,7 @@ import com.codegeasse1.hikariadblock.data.entities.ProtectionProfile
 import com.codegeasse1.hikariadblock.data.entities.TopBlockedDomain
 import com.codegeasse1.hikariadblock.data.repository.FilterListRepository
 import com.codegeasse1.hikariadblock.service.AdBlockVpnService
+import com.codegeasse1.hikariadblock.service.ServiceController
 import com.codegeasse1.hikariadblock.service.VpnState
 import com.codegeasse1.hikariadblock.service.RootProxyService
 import com.codegeasse1.hikariadblock.service.ShizukuProxyService
@@ -42,7 +43,7 @@ class HomeViewModel(
 ) : ViewModel() {
 
     val routingMode: StateFlow<String> = appPrefs.routingMode
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), "local")
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), AppPreferences.ROUTING_MODE_DIRECT)
 
     // Trusted networks (#197): true when Hikari AdBlock was auto-paused on a
     // trusted Wi-Fi, so Home can show a distinct state instead of "Unprotected".
@@ -73,7 +74,13 @@ class HomeViewModel(
         state1 == VpnState.STARTING || state1 == VpnState.RESTARTING ||
             state2 == VpnState.STARTING || state2 == VpnState.RESTARTING ||
             state3 == VpnState.STARTING || state3 == VpnState.RESTARTING
-    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), AdBlockVpnService.isConnecting)
+    }.stateIn(
+        viewModelScope,
+        SharingStarted.WhileSubscribed(5000),
+        AdBlockVpnService.isConnecting || AdBlockVpnService.isRestarting ||
+            RootProxyService.state.value == VpnState.STARTING || RootProxyService.state.value == VpnState.RESTARTING ||
+            ShizukuProxyService.state.value == VpnState.STARTING || ShizukuProxyService.state.value == VpnState.RESTARTING
+    )
 
     val vpnStopping: StateFlow<Boolean> = combine(
         AdBlockVpnService.state,
@@ -159,18 +166,7 @@ class HomeViewModel(
     }
 
     fun stopVpn(context: Context) {
-        if (RootProxyService.isRunning) {
-            RootProxyService.stop(context)
-        }
-        if (ShizukuProxyService.isRunning) {
-            ShizukuProxyService.stop(context)
-        }
-        if (AdBlockVpnService.isRunning) {
-            val intent = Intent(context, AdBlockVpnService::class.java).apply {
-                action = AdBlockVpnService.ACTION_STOP
-            }
-            context.startService(intent)
-        }
+        ServiceController.requestStop(context)
     }
 
     fun preloadFilter() {

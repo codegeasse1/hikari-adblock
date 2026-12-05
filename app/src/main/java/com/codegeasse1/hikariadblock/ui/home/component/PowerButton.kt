@@ -47,7 +47,8 @@ fun PowerButton(
     isActive: Boolean,
     isConnecting: Boolean,
     onClick: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    allowClickWhileConnecting: Boolean = true,
 ) {
     val vpnStateDescription = when {
         isConnecting -> stringResource(R.string.accessibility_vpn_connecting)
@@ -167,7 +168,7 @@ fun PowerButton(
                 .clickable(
                     interactionSource = interactionSource,
                     indication = null,
-                    enabled = !isConnecting
+                    enabled = !isConnecting || allowClickWhileConnecting
                 ) { onClick() }
                 .semantics {
                     contentDescription = toggleDescription

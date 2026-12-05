@@ -24,14 +24,14 @@ object ServiceController {
      * Safe to call from any thread.
      */
     fun requestRestart(context: Context) {
-        // Check all services — at least one might be running
-        if (RootProxyService.isRunning) {
+        // Check all services — at least one might be running/starting
+        if (RootProxyService.isActiveOrStarting) {
             RootProxyService.requestRestart(context)
         }
-        if (ShizukuProxyService.isRunning) {
+        if (ShizukuProxyService.isActiveOrStarting) {
             ShizukuProxyService.requestRestart(context)
         }
-        if (AdBlockVpnService.isRunning) {
+        if (AdBlockVpnService.isActiveOrStarting) {
             AdBlockVpnService.requestRestart(context)
         }
     }
@@ -56,13 +56,13 @@ object ServiceController {
      * Stop whichever service is currently running.
      */
     fun requestStop(context: Context) {
-        if (RootProxyService.isRunning) {
+        if (RootProxyService.isActiveOrStarting) {
             RootProxyService.stop(context)
         }
-        if (ShizukuProxyService.isRunning) {
+        if (ShizukuProxyService.isActiveOrStarting) {
             ShizukuProxyService.stop(context)
         }
-        if (AdBlockVpnService.isRunning) {
+        if (AdBlockVpnService.isActiveOrStarting) {
             AdBlockVpnService.stop(context)
         }
     }

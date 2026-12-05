@@ -44,6 +44,19 @@ class HikariApp : Application() {
         // forks that don't deliver the callback (e.g. Shevery).
         ShizukuManager.init()
 
+        // Failsafe: if a previous Shizuku HTTP proxy session crashed or the phone
+        // rebooted without clearing global http_proxy, clear it immediately so
+        // the device never loses internet access.
+        if (!com.codegeasse1.hikariadblock.service.ShizukuProxyService.isActiveOrStarting &&
+            ShizukuManager.isOurHttpProxyConfigured(this)
+        ) {
+            CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
+                if (ShizukuManager.waitForBinder(2_000L) && ShizukuManager.hasPermission()) {
+                    ShizukuManager.clearHttpProxy()
+                }
+            }
+        }
+
         // Schedule auto-update for filter lists after Koin is initialized
         val appPreferences: AppPreferences by inject()
         applicationScope.launch {
