@@ -205,6 +205,9 @@ class ShizukuHttpProxyServer(
     private val firewallManagerProvider: () -> FirewallManager?,
     private val recordLogProvider: () -> Boolean,
     private val safeSearchProvider: () -> Boolean,
+    private val upstreamDnsProvider: () -> String = { "1.1.1.1" },
+    private val fallbackDnsProvider: () -> String = { "8.8.8.8" },
+    private val procTcpUidProvider: ((Int) -> Int)? = null,
 ) {
     private val ownUid = context.applicationInfo.uid
     private val running = AtomicBoolean(false)
@@ -323,15 +326,24 @@ class ShizukuHttpProxyServer(
 
             val request = HttpProxyRequestParser.readAndParse(clientIn) ?: return
             val host = DomainSanitizer.sanitizeDomain(request.host).ifEmpty { request.host }
+            val queryType = if (request.isConnect) "HTTPS" else "HTTP"
             val startMs = System.currentTimeMillis()
 
             val (uid, packageName, appLabel) = resolveClientApp(client)
 
             // Never block our own app's downloads/updates
             if (uid == ownUid || packageName == context.packageName) {
-                relayRequest(client, clientIn, clientOut, request, host, packageName, pool) { sess ->
-                    session = sess
-                }
+                relayRequest(
+                    client = client,
+                    clientIn = clientIn,
+                    clientOut = clientOut,
+                    request = request,
+                    host = host,
+                    packageName = packageName,
+                    pool = pool,
+                    onSessionCreated = { sess -> session = sess },
+                    onConnected = {},
+                )
                 return
             }
 
@@ -340,22 +352,33 @@ class ShizukuHttpProxyServer(
                 val fw = firewallManagerProvider()
                 if (fw != null && packageName.isNotEmpty() && fw.shouldBlock(packageName)) {
                     sendForbidden(clientOut)
-                    logEvent(host, true, System.currentTimeMillis() - startMs, appLabel, packageName, "", FilterListRepository.BLOCK_REASON_FIREWALL)
+                    logEvent(host, true, System.currentTimeMillis() - startMs, appLabel, packageName, "", FilterListRepository.BLOCK_REASON_FIREWALL, queryType)
                     return
                 }
 
                 val (blocked, reason) = filterRepo.evaluateDomainForProxy(host)
                 if (blocked) {
                     sendForbidden(clientOut)
-                    logEvent(host, true, System.currentTimeMillis() - startMs, appLabel, packageName, "", reason)
+                    logEvent(host, true, System.currentTimeMillis() - startMs, appLabel, packageName, "", reason, queryType)
                     return
                 }
             }
 
-            val resolvedIp = relayRequest(client, clientIn, clientOut, request, host, packageName, pool) { sess ->
-                session = sess
-            }
-            logEvent(host, false, System.currentTimeMillis() - startMs, appLabel, packageName, resolvedIp, "")
+            relayRequest(
+                client = client,
+                clientIn = clientIn,
+                clientOut = clientOut,
+                request = request,
+                host = host,
+                packageName = packageName,
+                pool = pool,
+                onSessionCreated = { sess -> session = sess },
+                onConnected = { resolvedIp ->
+                    // Log immediately on upstream connect rather than waiting for long-lived
+                    // HTTP/2 CONNECT tunnels to close (which can stay open for minutes).
+                    logEvent(host, false, System.currentTimeMillis() - startMs, appLabel, packageName, resolvedIp, "", queryType)
+                },
+            )
         } catch (e: Exception) {
             if (running.get()) {
                 Timber.d("Proxy client error: ${e.message}")
@@ -379,7 +402,8 @@ class ShizukuHttpProxyServer(
         packageName: String,
         pool: ExecutorService,
         onSessionCreated: (ActiveSession) -> Unit,
-    ): String {
+        onConnected: (String) -> Unit,
+    ) {
         val targetHost = if (safeSearchProvider() && isGoogleSearchHost(host)) {
             "forcesafesearch.google.com"
         } else {
@@ -390,6 +414,7 @@ class ShizukuHttpProxyServer(
         val sess = ActiveSession(host, packageName, client, upstream)
         activeSessions.add(sess)
         onSessionCreated(sess)
+        onConnected(resolvedIp)
 
         upstream.soTimeout = RELAY_TIMEOUT_MS
         upstream.tcpNoDelay = true
@@ -414,11 +439,16 @@ class ShizukuHttpProxyServer(
         try { client.close() } catch (_: Exception) {}
         try { upstream.close() } catch (_: Exception) {}
         try { c2u.get() } catch (_: Exception) {}
-        return resolvedIp
     }
 
     private fun connectUpstream(host: String, port: Int): Socket {
-        val addresses = InetAddress.getAllByName(host)
+        // Resolve directly via clean UDP DNS first so Hikari-whitelisted sites
+        // succeed even when system Private DNS (DoT) is blocking ad domains.
+        val addresses = DirectDnsResolver.resolve(
+            host = host,
+            upstreamDns = upstreamDnsProvider(),
+            fallbackDns = fallbackDnsProvider(),
+        )
         // Try IPv4 addresses first (matches mobile/dual-stack reliability), then any remaining
         val ordered = addresses.sortedBy { if (it is java.net.Inet4Address) 0 else 1 }
         var lastError: Exception? = null
@@ -457,14 +487,24 @@ class ShizukuHttpProxyServer(
     }
 
     private fun resolveClientApp(client: Socket): Triple<Int, String, String> {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return Triple(-1, "", "")
+        var uid = -1
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            try {
+                val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+                val local = client.remoteSocketAddress as? InetSocketAddress
+                val remote = client.localSocketAddress as? InetSocketAddress
+                if (cm != null && local != null && remote != null) {
+                    uid = cm.getConnectionOwnerUid(OsConstants.IPPROTO_TCP, local, remote)
+                }
+            } catch (_: Exception) {
+                uid = -1
+            }
+        }
+        if (uid < 0 && client.port > 0) {
+            uid = procTcpUidProvider?.invoke(client.port) ?: -1
+        }
+        if (uid < 0) return Triple(-1, "", "")
         return try {
-            val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
-                ?: return Triple(-1, "", "")
-            val local = client.remoteSocketAddress as? InetSocketAddress ?: return Triple(-1, "", "")
-            val remote = client.localSocketAddress as? InetSocketAddress ?: return Triple(-1, "", "")
-            val uid = cm.getConnectionOwnerUid(OsConstants.IPPROTO_TCP, local, remote)
-            if (uid < 0) return Triple(-1, "", "")
             val pm = context.packageManager
             val pkg = pm.getPackagesForUid(uid)?.firstOrNull() ?: ""
             val label = if (pkg.isNotEmpty()) {
@@ -474,7 +514,7 @@ class ShizukuHttpProxyServer(
             } else ""
             Triple(uid, pkg, label)
         } catch (_: Exception) {
-            Triple(-1, "", "")
+            Triple(uid, "", "")
         }
     }
 
@@ -486,6 +526,7 @@ class ShizukuHttpProxyServer(
         packageName: String,
         resolvedIp: String,
         blockedBy: String,
+        queryType: String = "HTTPS",
     ) {
         if (!recordLogProvider()) return
         scope.launch(Dispatchers.IO) {
@@ -494,7 +535,7 @@ class ShizukuHttpProxyServer(
                     DnsLogEntry(
                         domain = domain,
                         isBlocked = isBlocked,
-                        queryType = "HTTPS",
+                        queryType = queryType,
                         responseTimeMs = responseTimeMs,
                         appName = appName,
                         packageName = packageName,

@@ -29,6 +29,7 @@ object IptablesManager {
     private const val LOCAL_DNS_PORT = 15353
     private const val PREF_RESTORE = "hikari_net_restore"
     private const val KEY_SAVED_PRIVATE_DNS_MODE = "saved_private_dns_mode"
+    private const val KEY_SAVED_PRIVATE_DNS_SPECIFIER = "saved_private_dns_specifier"
 
     const val BIN_IPV4 = "iptables"
     const val BIN_IPV6 = "ip6tables"
@@ -172,6 +173,44 @@ object IptablesManager {
             else -> "opportunistic"
         }
         prefs.edit().putString(KEY_SAVED_PRIVATE_DNS_MODE, toSave).apply()
+    }
+
+    fun savePrivateDnsConfigIfNeeded(
+        context: Context,
+        currentModeProvider: () -> String?,
+        currentSpecifierProvider: () -> String?
+    ) {
+        val prefs = context.getSharedPreferences(PREF_RESTORE, Context.MODE_PRIVATE)
+        if (prefs.contains(KEY_SAVED_PRIVATE_DNS_MODE)) return
+        val mode = currentModeProvider()?.trim()?.lowercase()
+        val toSave = when (mode) {
+            "hostname", "opportunistic", "off" -> mode
+            else -> "opportunistic"
+        }
+        val spec = currentSpecifierProvider()?.trim()?.takeIf { it.isNotEmpty() && it != "null" } ?: ""
+        prefs.edit()
+            .putString(KEY_SAVED_PRIVATE_DNS_MODE, toSave)
+            .putString(KEY_SAVED_PRIVATE_DNS_SPECIFIER, spec)
+            .apply()
+    }
+
+    fun hasSavedPrivateDnsRestore(context: Context): Boolean =
+        context.getSharedPreferences(PREF_RESTORE, Context.MODE_PRIVATE)
+            .contains(KEY_SAVED_PRIVATE_DNS_MODE)
+
+    fun consumeSavedPrivateDnsConfig(context: Context?): Pair<String, String> {
+        if (context == null) return "opportunistic" to ""
+        val prefs = context.getSharedPreferences(PREF_RESTORE, Context.MODE_PRIVATE)
+        val savedMode = prefs.getString(KEY_SAVED_PRIVATE_DNS_MODE, null)
+        val savedSpec = prefs.getString(KEY_SAVED_PRIVATE_DNS_SPECIFIER, "") ?: ""
+        if (savedMode != null) {
+            prefs.edit()
+                .remove(KEY_SAVED_PRIVATE_DNS_MODE)
+                .remove(KEY_SAVED_PRIVATE_DNS_SPECIFIER)
+                .apply()
+            return savedMode to savedSpec
+        }
+        return "opportunistic" to ""
     }
 
     fun consumeSavedPrivateDnsMode(context: Context?): String {

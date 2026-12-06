@@ -27,13 +27,16 @@ class BootReceiver : BroadcastReceiver() {
                 val wasEnabled = prefs.vpnEnabled.first()
                 val routingMode = prefs.routingMode.first()
 
-                // Failsafe: clear any stale local global http_proxy left from before reboot/crash
-                // unless Shizuku mode is about to auto-start right here.
+                // Failsafe: clear any stale local global http_proxy / Private DNS left
+                // from before reboot/crash unless Shizuku mode is about to auto-start right here.
                 val willAutoStartShizuku = autoReconnect && wasEnabled &&
                     routingMode == AppPreferences.ROUTING_MODE_SHIZUKU
-                if (!willAutoStartShizuku && ShizukuManager.isOurHttpProxyConfigured(context)) {
+                val needsProxyCleanup = ShizukuManager.isOurHttpProxyConfigured(context)
+                val needsPrivateDnsCleanup = IptablesManager.hasSavedPrivateDnsRestore(context)
+                if (!willAutoStartShizuku && (needsProxyCleanup || needsPrivateDnsCleanup)) {
                     if (ShizukuManager.waitForBinder(3_000L) && ShizukuManager.hasPermission()) {
-                        ShizukuManager.clearHttpProxy()
+                        if (needsProxyCleanup) ShizukuManager.clearHttpProxy()
+                        if (needsPrivateDnsCleanup) ShizukuManager.restoreSavedPrivateDns(context)
                     }
                 }
 

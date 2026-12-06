@@ -18,6 +18,7 @@ import timber.log.Timber
 import timber.log.Timber.DebugTree
 import com.codegeasse1.hikariadblock.utils.CrashReportingManager
 import com.codegeasse1.hikariadblock.utils.FileLoggingTree
+import com.codegeasse1.hikariadblock.service.IptablesManager
 import com.codegeasse1.hikariadblock.service.ShizukuManager
 
 
@@ -44,15 +45,18 @@ class HikariApp : Application() {
         // forks that don't deliver the callback (e.g. Shevery).
         ShizukuManager.init()
 
-        // Failsafe: if a previous Shizuku HTTP proxy session crashed or the phone
-        // rebooted without clearing global http_proxy, clear it immediately so
-        // the device never loses internet access.
+        // Failsafe: if a previous Shizuku HTTP proxy / Private DNS session crashed or
+        // the phone rebooted without restoring settings, clean up immediately so
+        // the device never loses internet access or retains modified Private DNS.
+        val needsProxyCleanup = ShizukuManager.isOurHttpProxyConfigured(this)
+        val needsPrivateDnsCleanup = IptablesManager.hasSavedPrivateDnsRestore(this)
         if (!com.codegeasse1.hikariadblock.service.ShizukuProxyService.isActiveOrStarting &&
-            ShizukuManager.isOurHttpProxyConfigured(this)
+            (needsProxyCleanup || needsPrivateDnsCleanup)
         ) {
             CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
                 if (ShizukuManager.waitForBinder(2_000L) && ShizukuManager.hasPermission()) {
-                    ShizukuManager.clearHttpProxy()
+                    if (needsProxyCleanup) ShizukuManager.clearHttpProxy()
+                    if (needsPrivateDnsCleanup) ShizukuManager.restoreSavedPrivateDns(this@HikariApp)
                 }
             }
         }

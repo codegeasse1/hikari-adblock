@@ -523,10 +523,10 @@
     <string name="root_proxy_start_failed_title">Hikari AdBlock failed to start</string>
     <string name="root_proxy_start_failed_text">Could not get root access to start protection. Tap Enable to retry.</string>
     <string name="settings_shizuku">Shizuku Mode</string>
-    <string name="settings_shizuku_desc">Filter traffic in background without root or a VPN icon (uses Shizuku)</string>
+    <string name="settings_shizuku_desc">Block ads in browsers &amp; apps without root or a VPN icon (uses Shizuku)</string>
     <string name="shizuku_not_available">Shizuku is not running. Start the Shizuku app (ADB/wireless debugging) and try again.</string>
     <string name="shizuku_permission_denied">Shizuku permission was denied. Grant it in the Shizuku app and try again.</string>
-    <string name="shizuku_proxy_notification_text">Shizuku mode active — filtering traffic without VPN icon</string>
+    <string name="shizuku_proxy_notification_text">Shizuku mode active — blocking ads in browsers &amp; apps without VPN icon</string>
     <string name="shizuku_start_failed_title">Hikari AdBlock failed to start</string>
     <string name="shizuku_start_failed_text">Could not start protection through Shizuku. Check that Shizuku is running and granted permission, then tap Enable to retry.</string>
     <string name="shizuku_iptables_blocked_title">Shizuku mode can\'t work on this device</string>

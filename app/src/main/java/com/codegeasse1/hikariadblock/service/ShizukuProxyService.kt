@@ -26,6 +26,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicLong
 import com.codegeasse1.hikariadblock.utils.startOfDayMillis
 import com.codegeasse1.hikariadblock.worker.ShizukuProxyResumeWorker
 import kotlinx.coroutines.cancel
@@ -214,6 +216,21 @@ class ShizukuProxyService : Service() {
     @Volatile
     private var isRecordDnsLogsEnabled = true
 
+    @Volatile
+    private var upstreamDnsSnapshot: String = "1.1.1.1"
+
+    @Volatile
+    private var fallbackDnsSnapshot: String = "8.8.8.8"
+
+    @Volatile
+    private var privateDnsAppliedInHttpMode: Boolean = false
+
+    @Volatile
+    private var procTcpSupported: Boolean = true
+    private val procTcpPortUids = ConcurrentHashMap<Int, Int>()
+    private val lastProcTcpReadMs = AtomicLong(0L)
+    private val procTcpReadLock = Any()
+
     override fun onCreate() {
         super.onCreate()
         val koin = getKoin()
@@ -255,6 +272,9 @@ class ShizukuProxyService : Service() {
             firewallManagerProvider = { firewallManager },
             recordLogProvider = { isRecordDnsLogsEnabled },
             safeSearchProvider = { safeSearchSnapshot },
+            upstreamDnsProvider = { upstreamDnsSnapshot },
+            fallbackDnsProvider = { fallbackDnsSnapshot },
+            procTcpUidProvider = { clientPort -> lookupClientUidViaShizuku(clientPort) },
         )
         observeLiveRuleChanges()
         Timber.d("ShizukuProxyService created")
@@ -419,6 +439,9 @@ class ShizukuProxyService : Service() {
                 val dohUrl = appPrefs.dohUrl.first()
                 val safeSearch = appPrefs.safeSearchEnabled.first()
                 safeSearchSnapshot = safeSearch
+                upstreamDnsSnapshot = cleanResolverIp(primary, defaultIp = "1.1.1.1")
+                fallbackDnsSnapshot = cleanResolverIp(fallback, defaultIp = "8.8.8.8")
+                DirectDnsResolver.clearCache()
                 val youtubeSafe = appPrefs.youtubeRestrictedMode.first()
                 val responseType = appPrefs.dnsResponseType.first()
 
@@ -491,12 +514,19 @@ class ShizukuProxyService : Service() {
 
                         if (!proxyStarted) {
                             filterRepo.activateProxyMatchers()
+                            procTcpSupported = true
+                            procTcpPortUids.clear()
+                            lastProcTcpReadMs.set(0L)
                             val port = httpProxyServer?.start(ShizukuHttpProxyServer.DEFAULT_PORT) ?: 0
                             if (port > 0 && ShizukuManager.setHttpProxy("127.0.0.1", port)) {
                                 httpProxyPort = port
                                 activeMode = ShizukuBackendMode.HTTP_PROXY
+                                privateDnsAppliedInHttpMode = ShizukuManager.setPrivateDnsAdBlock(this@ShizukuProxyService)
                                 proxyStarted = true
-                                Timber.d("Shizuku non-root HTTP proxy active on 127.0.0.1:$port")
+                                Timber.d(
+                                    "Shizuku non-root hybrid protection active on 127.0.0.1:$port " +
+                                        "(privateDnsAdBlock=$privateDnsAppliedInHttpMode)"
+                                )
                             } else {
                                 httpProxyServer?.stop()
                                 filterRepo.releaseProxyMatchers()
@@ -566,11 +596,17 @@ class ShizukuProxyService : Service() {
     }
 
     private fun teardownActiveBackend(restorePrivateDns: Boolean = true) {
+        DirectDnsResolver.clearCache()
         when (activeMode) {
             ShizukuBackendMode.HTTP_PROXY -> {
                 ShizukuManager.clearHttpProxy()
+                if (restorePrivateDns) {
+                    ShizukuManager.restoreSavedPrivateDns(this@ShizukuProxyService)
+                    privateDnsAppliedInHttpMode = false
+                }
                 httpProxyServer?.stop()
                 filterRepo.releaseProxyMatchers()
+                procTcpPortUids.clear()
                 httpProxyPort = 0
             }
             ShizukuBackendMode.NETFILTER -> {
@@ -582,8 +618,13 @@ class ShizukuProxyService : Service() {
                 if (ShizukuManager.isOurHttpProxyConfigured(this@ShizukuProxyService)) {
                     ShizukuManager.clearHttpProxy()
                 }
+                if (restorePrivateDns && IptablesManager.hasSavedPrivateDnsRestore(this@ShizukuProxyService)) {
+                    ShizukuManager.restoreSavedPrivateDns(this@ShizukuProxyService)
+                    privateDnsAppliedInHttpMode = false
+                }
                 httpProxyServer?.stop()
                 filterRepo.releaseProxyMatchers()
+                procTcpPortUids.clear()
                 dnsFrontendProxy.stop()
                 goTunnelAdapter.stop()
             }
@@ -721,11 +762,44 @@ class ShizukuProxyService : Service() {
                             Timber.w("global http_proxy disappeared — re-applying :$httpProxyPort")
                             ShizukuManager.setHttpProxy("127.0.0.1", httpProxyPort)
                         }
+                        if (privateDnsAppliedInHttpMode && !ShizukuManager.isPrivateDnsAdBlockActive()) {
+                            Timber.w("Private DNS AdBlock disappeared — re-applying")
+                            ShizukuManager.setPrivateDnsAdBlock(this@ShizukuProxyService)
+                        }
                     }
                     ShizukuBackendMode.NONE -> Unit
                 }
             }
         }
+    }
+
+    private fun lookupClientUidViaShizuku(clientPort: Int): Int {
+        if (clientPort <= 0) return -1
+        procTcpPortUids[clientPort]?.let { return it }
+        if (!procTcpSupported || httpProxyPort <= 0) return -1
+        synchronized(procTcpReadLock) {
+            procTcpPortUids[clientPort]?.let { return it }
+            val now = System.currentTimeMillis()
+            if (now - lastProcTcpReadMs.get() < 50L) return -1
+            lastProcTcpReadMs.set(now)
+            val parsed = ShizukuManager.readLoopbackTcpPortUids(httpProxyPort)
+            if (parsed == null) {
+                procTcpSupported = false
+                return -1
+            }
+            if (procTcpPortUids.size > 2048) procTcpPortUids.clear()
+            procTcpPortUids.putAll(parsed)
+            return procTcpPortUids[clientPort] ?: -1
+        }
+    }
+
+    private fun cleanResolverIp(candidate: String, defaultIp: String): String {
+        val trimmed = candidate.trim()
+        // For proxy-allowed domains (especially Hikari-whitelisted ones), use a
+        // non-filtering resolver if upstream is an AdGuard filtering DNS IP so
+        // Hikari's local whitelist/rules stay authoritative.
+        val adguardFilteringIps = setOf("94.140.14.14", "94.140.15.15", "94.140.14.15", "94.140.15.16")
+        return if (trimmed.isNotEmpty() && trimmed !in adguardFilteringIps) trimmed else defaultIp
     }
 
     override fun onDestroy() {

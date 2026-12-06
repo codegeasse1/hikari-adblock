@@ -641,4 +641,82 @@ object ShizukuManager {
             false
         }
     }
+
+    /**
+     * Configure Android Private DNS (DoT) via Shizuku so apps that bypass
+     * `global http_proxy` (games, social apps, ad SDKs) still have ad and
+     * tracker domains blocked system-wide without root or a VPN icon.
+     */
+    fun setPrivateDnsAdBlock(
+        context: Context,
+        specifier: String = DEFAULT_PRIVATE_DNS_ADBLOCK_HOST,
+    ): Boolean {
+        val cleanHost = sanitizeHostname(specifier).ifEmpty { DEFAULT_PRIVATE_DNS_ADBLOCK_HOST }
+        IptablesManager.savePrivateDnsConfigIfNeeded(
+            context = context,
+            currentModeProvider = {
+                exec("settings get global private_dns_mode", logErrors = false)
+                    .output.trim().takeUnless { it == "null" }
+            },
+            currentSpecifierProvider = {
+                exec("settings get global private_dns_specifier", logErrors = false)
+                    .output.trim().takeUnless { it == "null" }
+            },
+        )
+        val res = exec(
+            "settings put global private_dns_specifier $cleanHost; " +
+                "settings put global private_dns_mode hostname"
+        )
+        if (!res.ok) {
+            Timber.e("Failed to set Private DNS DoT ($cleanHost): ${res.output}")
+            return false
+        }
+        return isPrivateDnsAdBlockActive(cleanHost)
+    }
+
+    fun isPrivateDnsAdBlockActive(specifier: String = DEFAULT_PRIVATE_DNS_ADBLOCK_HOST): Boolean {
+        val cleanHost = sanitizeHostname(specifier).ifEmpty { DEFAULT_PRIVATE_DNS_ADBLOCK_HOST }
+        val mode = exec("settings get global private_dns_mode", logErrors = false).output.trim()
+        val spec = exec("settings get global private_dns_specifier", logErrors = false).output.trim()
+        return mode == "hostname" && spec.equals(cleanHost, ignoreCase = true)
+    }
+
+    fun restoreSavedPrivateDns(context: Context?) {
+        if (context == null || !IptablesManager.hasSavedPrivateDnsRestore(context)) return
+        val (savedMode, savedSpecifier) = IptablesManager.consumeSavedPrivateDnsConfig(context)
+        val specCmd = if (savedSpecifier.isNotEmpty()) {
+            "settings put global private_dns_specifier ${sanitizeHostname(savedSpecifier)}"
+        } else {
+            "settings delete global private_dns_specifier"
+        }
+        val modeCmd = if (savedMode.isNotEmpty()) {
+            "settings put global private_dns_mode ${sanitizeMode(savedMode)}"
+        } else {
+            "settings delete global private_dns_mode"
+        }
+        val res = exec("$specCmd; $modeCmd", logErrors = false)
+        Timber.d("Restored Private DNS via Shizuku (mode=$savedMode, spec=$savedSpecifier, ok=${res.ok})")
+    }
+
+    /**
+     * Read `/proc/net/tcp` + `/proc/net/tcp6` via Shizuku shell to map loopback
+     * client ports connected to [proxyPort] -> UID. Returns null if the ROM's
+     * SELinux policy denies shell read access so callers can disable polling.
+     */
+    fun readLoopbackTcpPortUids(proxyPort: Int): Map<Int, Int>? {
+        val res = exec("cat /proc/net/tcp /proc/net/tcp6 2>/dev/null", logErrors = false)
+        if (!res.ok && res.output.isBlank()) return null
+        return LoopbackTcpProcParser.parseClientPortUids(res.output, proxyPort)
+    }
+
+    private fun sanitizeHostname(host: String): String =
+        host.trim().filter { it.isLetterOrDigit() || it == '.' || it == '-' }
+
+    private fun sanitizeMode(mode: String): String =
+        when (mode.trim().lowercase()) {
+            "off", "opportunistic", "hostname" -> mode.trim().lowercase()
+            else -> "opportunistic"
+        }
+
+    const val DEFAULT_PRIVATE_DNS_ADBLOCK_HOST = "dns.adguard-dns.com"
 }
