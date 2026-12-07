@@ -923,22 +923,32 @@ class AdBlockVpnService : VpnService() {
                     }
                 }
 
-                // Route ALL traffic through WireGuard
-                b.addRoute("0.0.0.0", 0)
-                b.addRoute("::", 0)
-
-                // Exclude LAN/private IP ranges so local servers remain accessible
+                // Route ALL traffic through WireGuard (excluding LAN/private ranges by default
+                // so router pings, LAN devices, and WiFiman diagnostics don't hit 100% loss).
                 val excludeLan = runBlocking { appPrefs.excludeLan.first() }
+                b.addRoute("::", 0)
                 if (excludeLan && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                    try {
-                        b.excludeRoute(android.net.IpPrefix(java.net.InetAddress.getByName("10.0.0.0"), 8))
-                        b.excludeRoute(android.net.IpPrefix(java.net.InetAddress.getByName("172.16.0.0"), 12))
-                        b.excludeRoute(android.net.IpPrefix(java.net.InetAddress.getByName("192.168.0.0"), 16))
-                        b.excludeRoute(android.net.IpPrefix(java.net.InetAddress.getByName("169.254.0.0"), 16))
-                        Timber.d("LAN excluded from WireGuard VPN routes")
-                    } catch (e: Exception) {
-                        Timber.w(e, "Failed to exclude LAN routes")
+                    b.addRoute("0.0.0.0", 0)
+                    for (cidr in VpnRouteHelper.LAN_EXCLUDE_PREFIXES) {
+                        try {
+                            b.excludeRoute(
+                                android.net.IpPrefix(
+                                    java.net.InetAddress.getByName(cidr.address),
+                                    cidr.prefixLength
+                                )
+                            )
+                        } catch (e: Exception) {
+                            Timber.w(e, "Failed to exclude LAN prefix ${cidr.address}/${cidr.prefixLength}")
+                        }
                     }
+                    Timber.d("LAN excluded from WireGuard VPN routes (API 33+)")
+                } else if (excludeLan) {
+                    for (cidr in VpnRouteHelper.publicIpv4RoutesExcludingLan()) {
+                        b.addRoute(cidr.address, cidr.prefixLength)
+                    }
+                    Timber.d("LAN excluded from WireGuard VPN routes (CIDR split)")
+                } else {
+                    b.addRoute("0.0.0.0", 0)
                 }
 
                 // Use a fake local DNS address to force Android to send DNS on
@@ -998,7 +1008,33 @@ class AdBlockVpnService : VpnService() {
                 // force plaintext DNS on 53. Private/loopback dests are
                 // short-circuited to a direct dial by the handler's
                 // Gate 0, so LAN stays reachable without an exclude route.
-                b.addRoute("0.0.0.0", 0)
+                // However, excluding private/LAN CIDRs keeps ICMP pings (e.g. WiFiman
+                // router checks) and LAN traffic off the non-root TUN so they don't hit
+                // 100% packet loss, while 10.0.0.1/32 stays routed to DNS interception.
+                val excludeLan = runBlocking { appPrefs.excludeLan.first() }
+                if (excludeLan && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    b.addRoute("0.0.0.0", 0)
+                    for (cidr in VpnRouteHelper.LAN_EXCLUDE_PREFIXES) {
+                        try {
+                            b.excludeRoute(
+                                android.net.IpPrefix(
+                                    java.net.InetAddress.getByName(cidr.address),
+                                    cidr.prefixLength
+                                )
+                            )
+                        } catch (e: Exception) {
+                            Timber.w(e, "Failed to exclude LAN prefix ${cidr.address}/${cidr.prefixLength}")
+                        }
+                    }
+                    b.addRoute("10.0.0.1", 32)
+                } else if (excludeLan) {
+                    for (cidr in VpnRouteHelper.publicIpv4RoutesExcludingLan()) {
+                        b.addRoute(cidr.address, cidr.prefixLength)
+                    }
+                    b.addRoute("10.0.0.1", 32)
+                } else {
+                    b.addRoute("0.0.0.0", 0)
+                }
                 b
             }
 

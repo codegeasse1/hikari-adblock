@@ -7,8 +7,17 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.database.ContentObserver
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
+import android.net.Uri
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
+import android.provider.Settings
 import androidx.work.OneTimeWorkRequestBuilder
 import com.codegeasse1.hikariadblock.MainActivity
 import com.codegeasse1.hikariadblock.R
@@ -230,6 +239,15 @@ class ShizukuProxyService : Service() {
     private val procTcpPortUids = ConcurrentHashMap<Int, Int>()
     private val lastProcTcpReadMs = AtomicLong(0L)
     private val procTcpReadLock = Any()
+
+    private val hybridEnforceLock = Any()
+    private val lastHybridEnforceMs = AtomicLong(0L)
+
+    @Volatile
+    private var hybridSettingsObserver: ContentObserver? = null
+
+    @Volatile
+    private var hybridNetworkCallback: ConnectivityManager.NetworkCallback? = null
 
     override fun onCreate() {
         super.onCreate()
@@ -580,7 +598,10 @@ class ShizukuProxyService : Service() {
                 startNotificationUpdates()
                 com.codegeasse1.hikariadblock.widget.AdBlockWidgetProvider.sendUpdateBroadcast(this@ShizukuProxyService)
 
-                // 4. Start watchdog
+                // 4. Start watchdog & real-time hybrid self-healing guards
+                if (activeMode == ShizukuBackendMode.HTTP_PROXY) {
+                    registerHybridGuards()
+                }
                 startWatchdog()
             } catch (e: CancellationException) {
                 // Service/scope shutting down — let cancellation propagate.
@@ -596,6 +617,7 @@ class ShizukuProxyService : Service() {
     }
 
     private fun teardownActiveBackend(restorePrivateDns: Boolean = true) {
+        unregisterHybridGuards()
         DirectDnsResolver.clearCache()
         when (activeMode) {
             ShizukuBackendMode.HTTP_PROXY -> {
@@ -742,35 +764,142 @@ class ShizukuProxyService : Service() {
         watchdogJob?.cancel()
         watchdogJob = serviceScope.launch {
             while (isActive && _state.value == VpnState.RUNNING) {
-                delay(10_000)
-                when (activeMode) {
-                    ShizukuBackendMode.NETFILTER -> {
-                        if (!ShizukuManager.isActive()) {
-                            Timber.w("iptables rules disappeared — re-applying")
-                            ShizukuManager.setupRules(this@ShizukuProxyService, whitelistUids = whitelistedUids)
-                        }
-                    }
-                    ShizukuBackendMode.HTTP_PROXY -> {
-                        val srv = httpProxyServer
-                        if (srv == null || !srv.isAlive()) {
-                            val newPort = srv?.start(ShizukuHttpProxyServer.DEFAULT_PORT) ?: 0
-                            if (newPort > 0) {
-                                httpProxyPort = newPort
-                                ShizukuManager.setHttpProxy("127.0.0.1", newPort)
+                delay(5_000)
+                if (_state.value != VpnState.RUNNING) break
+                try {
+                    when (activeMode) {
+                        ShizukuBackendMode.NETFILTER -> {
+                            if (!ShizukuManager.isActive()) {
+                                Timber.w("iptables rules disappeared — re-applying")
+                                ShizukuManager.setupRules(this@ShizukuProxyService, whitelistUids = whitelistedUids)
                             }
-                        } else if (httpProxyPort > 0 && !ShizukuManager.isHttpProxyActive(httpProxyPort)) {
-                            Timber.w("global http_proxy disappeared — re-applying :$httpProxyPort")
-                            ShizukuManager.setHttpProxy("127.0.0.1", httpProxyPort)
                         }
-                        if (privateDnsAppliedInHttpMode && !ShizukuManager.isPrivateDnsAdBlockActive()) {
-                            Timber.w("Private DNS AdBlock disappeared — re-applying")
-                            ShizukuManager.setPrivateDnsAdBlock(this@ShizukuProxyService)
-                        }
+                        ShizukuBackendMode.HTTP_PROXY -> enforceHybridSettingsIfNeeded(force = true)
+                        ShizukuBackendMode.NONE -> Unit
                     }
-                    ShizukuBackendMode.NONE -> Unit
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (t: Throwable) {
+                    Timber.w(t, "Shizuku watchdog check error")
                 }
             }
         }
+    }
+
+    private fun enforceHybridSettingsIfNeeded(force: Boolean = false) {
+        if (_state.value != VpnState.RUNNING || activeMode != ShizukuBackendMode.HTTP_PROXY) return
+        val now = System.currentTimeMillis()
+        if (!force && now - lastHybridEnforceMs.get() < 400L) return
+
+        synchronized(hybridEnforceLock) {
+            if (_state.value != VpnState.RUNNING || activeMode != ShizukuBackendMode.HTTP_PROXY) return
+            lastHybridEnforceMs.set(System.currentTimeMillis())
+
+            val srv = httpProxyServer
+            val proxyNeedsApply = if (srv == null || !srv.isAlive()) {
+                val newPort = srv?.start(ShizukuHttpProxyServer.DEFAULT_PORT) ?: 0
+                if (newPort > 0) {
+                    httpProxyPort = newPort
+                    true
+                } else {
+                    false
+                }
+            } else {
+                httpProxyPort > 0 && !ShizukuManager.isHttpProxyActiveLocal(this, httpProxyPort)
+            }
+
+            val dnsNeedsApply = privateDnsAppliedInHttpMode &&
+                !ShizukuManager.isPrivateDnsAdBlockActiveLocal(this)
+
+            if (!proxyNeedsApply && !dnsNeedsApply) return
+
+            if (!ShizukuManager.isBinderAlive()) {
+                ShizukuManager.waitForBinder(1_000L)
+            }
+            if (!ShizukuManager.isBinderAlive() || !ShizukuManager.hasPermission()) {
+                Timber.w("Shizuku binder unavailable while repairing hybrid protection")
+                return
+            }
+
+            if (proxyNeedsApply && httpProxyPort > 0) {
+                Timber.w("global http_proxy disappeared — re-applying :$httpProxyPort")
+                ShizukuManager.setHttpProxy("127.0.0.1", httpProxyPort)
+            }
+            if (dnsNeedsApply) {
+                Timber.w("Private DNS AdBlock disappeared — re-applying")
+                ShizukuManager.setPrivateDnsAdBlock(this@ShizukuProxyService)
+            }
+        }
+    }
+
+    private fun registerHybridGuards() {
+        unregisterHybridGuards()
+
+        try {
+            val observer = object : ContentObserver(Handler(Looper.getMainLooper())) {
+                override fun onChange(selfChange: Boolean, uri: Uri?) {
+                    if (_state.value != VpnState.RUNNING || activeMode != ShizukuBackendMode.HTTP_PROXY) return
+                    serviceScope.launch(Dispatchers.IO) {
+                        enforceHybridSettingsIfNeeded(force = false)
+                    }
+                }
+            }
+            val cr = contentResolver
+            listOf(
+                Settings.Global.getUriFor(Settings.Global.HTTP_PROXY),
+                Settings.Global.getUriFor("private_dns_mode"),
+                Settings.Global.getUriFor("private_dns_specifier"),
+            ).filterNotNull().forEach { uri ->
+                cr.registerContentObserver(uri, false, observer)
+            }
+            hybridSettingsObserver = observer
+        } catch (e: Exception) {
+            Timber.w(e, "Failed to register Shizuku settings observer")
+        }
+
+        try {
+            val cm = getSystemService(ConnectivityManager::class.java)
+            if (cm != null) {
+                val cb = object : ConnectivityManager.NetworkCallback() {
+                    override fun onAvailable(network: Network) {
+                        DirectDnsResolver.clearCache()
+                        if (_state.value == VpnState.RUNNING && activeMode == ShizukuBackendMode.HTTP_PROXY) {
+                            serviceScope.launch(Dispatchers.IO) {
+                                delay(250L)
+                                enforceHybridSettingsIfNeeded(force = true)
+                            }
+                        }
+                    }
+
+                    override fun onLost(network: Network) {
+                        DirectDnsResolver.clearCache()
+                    }
+                }
+                val req = NetworkRequest.Builder()
+                    .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                    .build()
+                cm.registerNetworkCallback(req, cb)
+                hybridNetworkCallback = cb
+            }
+        } catch (e: Exception) {
+            Timber.w(e, "Failed to register Shizuku network callback")
+        }
+    }
+
+    private fun unregisterHybridGuards() {
+        hybridSettingsObserver?.let { obs ->
+            try {
+                contentResolver.unregisterContentObserver(obs)
+            } catch (_: Exception) {}
+        }
+        hybridSettingsObserver = null
+
+        hybridNetworkCallback?.let { cb ->
+            try {
+                getSystemService(ConnectivityManager::class.java)?.unregisterNetworkCallback(cb)
+            } catch (_: Exception) {}
+        }
+        hybridNetworkCallback = null
     }
 
     private fun lookupClientUidViaShizuku(clientPort: Int): Int {
@@ -815,6 +944,7 @@ class ShizukuProxyService : Service() {
         if (neededTeardown) {
             teardownActiveBackend(restorePrivateDns = true)
         } else {
+            unregisterHybridGuards()
             httpProxyServer?.stop()
             dnsFrontendProxy.stop()
         }
@@ -823,8 +953,16 @@ class ShizukuProxyService : Service() {
     }
 
     override fun onTaskRemoved(rootIntent: Intent?) {
-        Timber.d("ShizukuProxyService onTaskRemoved — teardown active backend")
-        teardownActiveBackend(restorePrivateDns = true)
+        // Keep the foreground Shizuku service alive when the user swipes the
+        // Activity card away from Recents (tearing down here used to silently
+        // disable adblocking and logging while the UI still showed "Protected").
+        Timber.d("ShizukuProxyService onTaskRemoved — keeping protection active in background")
+        if (_state.value == VpnState.RUNNING && activeMode == ShizukuBackendMode.HTTP_PROXY) {
+            serviceScope.launch(Dispatchers.IO) {
+                delay(500L)
+                enforceHybridSettingsIfNeeded(force = true)
+            }
+        }
         super.onTaskRemoved(rootIntent)
     }
 

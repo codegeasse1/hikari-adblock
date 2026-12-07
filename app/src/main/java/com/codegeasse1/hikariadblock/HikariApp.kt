@@ -46,17 +46,25 @@ class HikariApp : Application() {
         ShizukuManager.init()
 
         // Failsafe: if a previous Shizuku HTTP proxy / Private DNS session crashed or
-        // the phone rebooted without restoring settings, clean up immediately so
-        // the device never loses internet access or retains modified Private DNS.
+        // the phone rebooted without restoring settings, clean up after giving
+        // START_STICKY / BootReceiver a moment to revive ShizukuProxyService first.
         val needsProxyCleanup = ShizukuManager.isOurHttpProxyConfigured(this)
         val needsPrivateDnsCleanup = IptablesManager.hasSavedPrivateDnsRestore(this)
         if (!com.codegeasse1.hikariadblock.service.ShizukuProxyService.isActiveOrStarting &&
             (needsProxyCleanup || needsPrivateDnsCleanup)
         ) {
             CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
+                kotlinx.coroutines.delay(1_500L)
+                if (com.codegeasse1.hikariadblock.service.ShizukuProxyService.isActiveOrStarting) {
+                    return@launch
+                }
                 if (ShizukuManager.waitForBinder(2_000L) && ShizukuManager.hasPermission()) {
-                    if (needsProxyCleanup) ShizukuManager.clearHttpProxy()
-                    if (needsPrivateDnsCleanup) ShizukuManager.restoreSavedPrivateDns(this@HikariApp)
+                    if (ShizukuManager.isOurHttpProxyConfigured(this@HikariApp)) {
+                        ShizukuManager.clearHttpProxy()
+                    }
+                    if (IptablesManager.hasSavedPrivateDnsRestore(this@HikariApp)) {
+                        ShizukuManager.restoreSavedPrivateDns(this@HikariApp)
+                    }
                 }
             }
         }

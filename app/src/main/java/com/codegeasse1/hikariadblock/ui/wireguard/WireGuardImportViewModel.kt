@@ -56,7 +56,7 @@ class WireGuardImportViewModel(
     val splitDnsZones: StateFlow<String> = _splitDnsZones.asStateFlow()
 
     /** Exclude LAN/private IPs from WireGuard tunnel. */
-    private val _excludeLan = MutableStateFlow(false)
+    private val _excludeLan = MutableStateFlow(true)
     val excludeLan: StateFlow<Boolean> = _excludeLan.asStateFlow()
 
     /** One-shot UI events. */
@@ -200,7 +200,10 @@ class WireGuardImportViewModel(
 
     fun setExcludeLan(enabled: Boolean) {
         _excludeLan.value = enabled
-        viewModelScope.launch { appPrefs.setExcludeLan(enabled) }
+        viewModelScope.launch {
+            appPrefs.setExcludeLan(enabled)
+            ServiceController.requestRestart(getApplication())
+        }
     }
 
     fun setSplitDnsZones(zones: String) {

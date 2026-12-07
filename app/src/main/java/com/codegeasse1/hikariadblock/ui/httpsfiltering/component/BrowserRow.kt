@@ -41,7 +41,7 @@ fun BrowserRow(
                 fontWeight = FontWeight.Medium
             )
             Text(
-                text = browser.packageName,
+                text = if (browser.isPwa) "PWA • ${browser.packageName}" else browser.packageName,
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
                 maxLines = 1

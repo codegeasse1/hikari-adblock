@@ -82,6 +82,8 @@ class WireGuardEditViewModel(
         data class Failed(val message: String) : EditEvent()
     }
 
+    private var preservedAmneziaInterface: WireGuardInterface? = null
+
     /** Load a profile into the form. Call once when the screen opens. */
     fun load(profileId: String) {
         viewModelScope.launch {
@@ -92,6 +94,7 @@ class WireGuardEditViewModel(
                 _isLoading.value = false
                 return@launch
             }
+            preservedAmneziaInterface = profile.config.interfaceConfig
             _state.value = profile.toFormState()
             _isLoading.value = false
         }
@@ -180,27 +183,33 @@ class WireGuardEditViewModel(
         return errs
     }
 
-    private fun WireGuardEditState.toProfile(): WireGuardProfile = WireGuardProfile(
-        id = profileId,
-        name = name.trim(),
-        config = WireGuardConfig(
-            interfaceConfig = WireGuardInterface(
-                privateKey = privateKey.trim(),
-                address = addresses.splitTrim(),
-                listenPort = listenPort.trim().toIntOrNull(),
-                dns = dns.splitTrim(),
+    private fun WireGuardEditState.toProfile(): WireGuardProfile {
+        val base = preservedAmneziaInterface
+        return WireGuardProfile(
+            id = profileId,
+            name = name.trim(),
+            config = WireGuardConfig(
+                interfaceConfig = (base ?: WireGuardInterface(
+                    privateKey = privateKey.trim(),
+                    address = addresses.splitTrim(),
+                )).copy(
+                    privateKey = privateKey.trim(),
+                    address = addresses.splitTrim(),
+                    listenPort = listenPort.trim().toIntOrNull(),
+                    dns = dns.splitTrim(),
+                ),
+                peers = peers.map { p ->
+                    WireGuardPeer(
+                        publicKey = p.publicKey.trim(),
+                        presharedKey = p.presharedKey.trim().takeIf { it.isNotEmpty() },
+                        endpoint = p.endpoint.trim().takeIf { it.isNotEmpty() },
+                        allowedIPs = p.allowedIPs.splitTrim(),
+                        persistentKeepalive = p.persistentKeepalive.trim().toIntOrNull(),
+                    )
+                },
             ),
-            peers = peers.map { p ->
-                WireGuardPeer(
-                    publicKey = p.publicKey.trim(),
-                    presharedKey = p.presharedKey.trim().takeIf { it.isNotEmpty() },
-                    endpoint = p.endpoint.trim().takeIf { it.isNotEmpty() },
-                    allowedIPs = p.allowedIPs.splitTrim(),
-                    persistentKeepalive = p.persistentKeepalive.trim().toIntOrNull(),
-                )
-            },
-        ),
-    )
+        )
+    }
 
     private fun WireGuardProfile.toFormState() = WireGuardEditState(
         profileId = id,

@@ -77,19 +77,8 @@ class FilterListRepository(
     @Volatile
     private var youtubeAdDomains: Set<String> = emptySet()
 
-    private class CompiledMatcher(
-        val category: String,
-        val bloom: tunnel.BloomFilter?,
-        val trie: tunnel.MmapTrie
-    ) {
-        fun close() {
-            try { bloom?.close() } catch (_: Exception) {}
-            try { trie.close() } catch (_: Exception) {}
-        }
-    }
-
     @Volatile
-    private var proxyMatchers: List<CompiledMatcher> = emptyList()
+    private var proxyEngine: tunnel.Engine? = null
 
     @Volatile
     private var proxyMatcherActive: Boolean = false
@@ -263,8 +252,8 @@ class FilterListRepository(
     }
 
     /**
-     * Load mmap'd tries and bloom filters for direct Kotlin-side evaluation
-     * (used by Shizuku HTTP Proxy mode). Safe to call repeatedly.
+     * Load mmap'd tries and bloom filters inside a lightweight Go Engine for
+     * fast evaluation (used by Shizuku HTTP Proxy mode). Safe to call repeatedly.
      */
     fun activateProxyMatchers() {
         proxyMatcherActive = true
@@ -274,38 +263,16 @@ class FilterListRepository(
     fun releaseProxyMatchers() {
         proxyMatcherActive = false
         synchronized(proxyMatcherLock) {
-            val old = proxyMatchers
-            proxyMatchers = emptyList()
-            old.forEach { it.close() }
+            proxyEngine?.setTries("", "", "", "")
+            proxyEngine = null
         }
     }
 
     private fun reloadProxyMatchersInternal() {
         synchronized(proxyMatcherLock) {
-            val newMatchers = mutableListOf<CompiledMatcher>()
-            fun loadCategory(trieCsv: String, bloomCsv: String, category: String) {
-                if (trieCsv.isEmpty()) return
-                val tries = trieCsv.split(',').filter { it.isNotEmpty() }
-                val blooms = bloomCsv.split(',')
-                for (i in tries.indices) {
-                    try {
-                        val trie = tunnel.Tunnel.loadMmapTrie(tries[i])
-                        val bloomPath = blooms.getOrNull(i)?.takeIf { it.isNotEmpty() }
-                        val bloom = bloomPath?.let {
-                            try { tunnel.Tunnel.loadBloomFilter(it) } catch (_: Exception) { null }
-                        }
-                        newMatchers.add(CompiledMatcher(category, bloom, trie))
-                    } catch (e: Exception) {
-                        Timber.w(e, "Failed to load proxy matcher for ${tries[i]}")
-                    }
-                }
-            }
-            loadCategory(adTriePaths, adBloomPaths, FilterList.CATEGORY_AD)
-            loadCategory(securityTriePaths, securityBloomPaths, FilterList.CATEGORY_SECURITY)
-            val old = proxyMatchers
-            proxyMatchers = newMatchers
-            old.forEach { it.close() }
-            Timber.d("Loaded ${newMatchers.size} proxy filter matchers")
+            val engine = proxyEngine ?: tunnel.Tunnel.newEngine().also { proxyEngine = it }
+            engine.setTries(adTriePaths, securityTriePaths, adBloomPaths, securityBloomPaths)
+            Timber.d("Loaded proxy filter tries into Go matcher engine")
         }
     }
 
@@ -322,22 +289,19 @@ class FilterListRepository(
         if (custom == 0L) return false to ""
         if (custom == 1L) return true to getBlockReason(d)
 
-        for (matcher in proxyMatchers) {
-            try {
-                val maybeHit = matcher.bloom == null || matcher.bloom.mightContainDomainOrParent(d)
-                if (maybeHit && matcher.trie.containsOrParent(d)) {
-                    val reason = if (matcher.category == FilterList.CATEGORY_SECURITY) {
-                        BLOCK_REASON_SECURITY
-                    } else {
-                        BLOCK_REASON_FILTER_LIST
-                    }
-                    return true to reason
-                }
-            } catch (e: Exception) {
-                Timber.w(e, "Proxy matcher error for $d")
+        val engine = proxyEngine ?: return false to ""
+        return try {
+            if (engine.isDomainBlocked(d)) {
+                val isSecurity = securityTriePaths.split(',')
+                    .any { it.isNotEmpty() && tunnel.Tunnel.checkDomainInTrieFile(it, d) }
+                true to if (isSecurity) BLOCK_REASON_SECURITY else BLOCK_REASON_FILTER_LIST
+            } else {
+                false to ""
             }
+        } catch (e: Exception) {
+            Timber.w(e, "Proxy matcher error for $d")
+            false to ""
         }
-        return false to ""
     }
 
     // ────────────────────────────────────────────────────────────────────

@@ -340,7 +340,7 @@ class AppPreferences(private val context: Context) {
     }
 
     val excludeLan: Flow<Boolean> = context.dataStore.data.map { prefs ->
-        prefs[KEY_EXCLUDE_LAN] ?: false
+        prefs[KEY_EXCLUDE_LAN] ?: true
     }
 
     // ── Trusted Wi-Fi networks (#197) ──────────────────────────────

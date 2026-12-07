@@ -30,13 +30,15 @@ import java.io.File
 
 // ── Data Classes ────────────────────────────────────────────────────────────
 
-/** Represents an installed browser detected on the device. */
+/** Represents an installed browser or PWA (WebAPK) detected on the device. */
 data class BrowserInfo(
     val packageName: String,
     val appName: String,
     val uid: Int,
     val icon: Drawable?,
-    val isSelected: Boolean = false
+    val isSelected: Boolean = false,
+    val isPwa: Boolean = false,
+    val runtimeHostPackage: String? = null,
 )
 
 /** Certificate installation verification status. */
@@ -385,12 +387,22 @@ class HttpsFilteringViewModel(
     }
 
     private fun syncUidsToGoEngine(browsers: List<BrowserInfo>) {
-        val selectedUids = browsers
-            .filter { it.isSelected }
-            .joinToString(",") { it.uid.toString() }
-        if (selectedUids.isNotEmpty()) {
-            engine.setMitmAllowedUIDs(selectedUids)
+        val pm = getApplication<Application>().packageManager
+        val selectedPkgs = browsers.filter { it.isSelected }.map { it.packageName }.toSet()
+        val uids = LinkedHashSet<Int>()
+        for (item in browsers) {
+            val hostSelected = item.runtimeHostPackage != null && item.runtimeHostPackage in selectedPkgs
+            if (item.packageName in selectedPkgs || hostSelected) {
+                uids.add(item.uid)
+                val hostPkg = item.runtimeHostPackage
+                if (!hostPkg.isNullOrEmpty()) {
+                    try {
+                        uids.add(pm.getPackageUid(hostPkg, 0))
+                    } catch (_: Exception) {}
+                }
+            }
         }
+        engine.setMitmAllowedUIDs(uids.joinToString(","))
     }
 
     @Suppress("DEPRECATION")
@@ -407,28 +419,61 @@ class HttpsFilteringViewModel(
             pm.queryIntentActivities(browserIntent, PackageManager.MATCH_ALL)
         }
 
-        // Load saved selected browsers from prefs
         val savedSelected = appPrefs.getSelectedBrowsersSnapshot()
+        val byPackage = LinkedHashMap<String, BrowserInfo>()
 
-        return activities
-            .mapNotNull { resolveInfo ->
-                val activityInfo = resolveInfo.activityInfo ?: return@mapNotNull null
-                val pkgName = activityInfo.packageName
-                try {
-                    val appInfo = pm.getApplicationInfo(pkgName, 0)
-                    BrowserInfo(
-                        packageName = pkgName,
-                        appName = pm.getApplicationLabel(appInfo).toString(),
-                        uid = appInfo.uid,
-                        icon = try { pm.getApplicationIcon(pkgName) } catch (_: Exception) { null },
-                        isSelected = pkgName in savedSelected
-                    )
-                } catch (_: PackageManager.NameNotFoundException) {
-                    null
-                }
+        for (resolveInfo in activities) {
+            val activityInfo = resolveInfo.activityInfo ?: continue
+            val pkgName = activityInfo.packageName
+            if (pkgName in byPackage) continue
+            try {
+                val appInfo = pm.getApplicationInfo(pkgName, 0)
+                byPackage[pkgName] = BrowserInfo(
+                    packageName = pkgName,
+                    appName = pm.getApplicationLabel(appInfo).toString(),
+                    uid = appInfo.uid,
+                    icon = try { pm.getApplicationIcon(pkgName) } catch (_: Exception) { null },
+                    isSelected = pkgName in savedSelected,
+                    isPwa = false,
+                )
+            } catch (_: PackageManager.NameNotFoundException) {}
+        }
+
+        // Also detect installed Chrome/Chromium/Edge/Samsung PWAs (WebAPKs), which
+        // do not declare generic https://www.example.com intent filters.
+        try {
+            val installedApps = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                pm.getInstalledApplications(
+                    PackageManager.ApplicationInfoFlags.of(PackageManager.GET_META_DATA.toLong())
+                )
+            } else {
+                pm.getInstalledApplications(PackageManager.GET_META_DATA)
             }
-            .distinctBy { it.packageName }
-            .sortedBy { it.appName }
+            for (appInfo in installedApps) {
+                val pkgName = appInfo.packageName
+                if (pkgName in byPackage) continue
+                val metaKeys = appInfo.metaData?.keySet() ?: emptySet()
+                if (!PwaPackageDetector.isWebApkPackage(pkgName, metaKeys)) continue
+                val runtimeHost = PwaPackageDetector.resolveRuntimeHost(
+                    appInfo.metaData?.getString(PwaPackageDetector.META_RUNTIME_HOST),
+                    pkgName,
+                )
+                byPackage[pkgName] = BrowserInfo(
+                    packageName = pkgName,
+                    appName = pm.getApplicationLabel(appInfo).toString(),
+                    uid = appInfo.uid,
+                    icon = try { pm.getApplicationIcon(pkgName) } catch (_: Exception) { null },
+                    isSelected = pkgName in savedSelected,
+                    isPwa = true,
+                    runtimeHostPackage = runtimeHost,
+                )
+            }
+        } catch (e: Exception) {
+            Timber.w(e, "Failed to scan installed WebAPK PWAs")
+        }
+
+        return byPackage.values
+            .sortedWith(compareBy<BrowserInfo> { it.isPwa }.thenBy { it.appName.lowercase() })
     }
 
     private suspend fun persistSelectedBrowsers(browsers: List<BrowserInfo>) {

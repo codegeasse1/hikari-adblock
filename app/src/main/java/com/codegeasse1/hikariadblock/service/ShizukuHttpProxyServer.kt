@@ -261,15 +261,28 @@ class ShizukuHttpProxyServer(
         executor = pool
 
         pool.execute {
-            while (running.get() && !server.isClosed) {
-                try {
-                    val client = server.accept()
-                    pool.execute { handleClient(client, pool) }
-                } catch (e: Exception) {
-                    if (running.get() && !server.isClosed) {
-                        Timber.w(e, "ShizukuHttpProxyServer accept error")
+            try {
+                while (running.get() && !server.isClosed) {
+                    try {
+                        val client = server.accept()
+                        try {
+                            pool.execute { handleClient(client, pool) }
+                        } catch (_: Throwable) {
+                            try { client.close() } catch (_: Exception) {}
+                        }
+                    } catch (e: Exception) {
+                        if (running.get() && !server.isClosed) {
+                            Timber.w(e, "ShizukuHttpProxyServer accept error")
+                        }
                     }
                 }
+            } catch (t: Throwable) {
+                if (running.get()) {
+                    Timber.e(t, "ShizukuHttpProxyServer accept loop terminated unexpectedly")
+                }
+            } finally {
+                // Mark dead on exit so ShizukuProxyService watchdog detects & restarts immediately
+                running.set(false)
             }
         }
 

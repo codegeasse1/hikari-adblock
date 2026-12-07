@@ -18,7 +18,7 @@ import kotlin.random.Random
  */
 object DirectDnsResolver {
 
-    private const val DNS_TIMEOUT_MS = 2500
+    private const val DNS_TIMEOUT_MS = 1200
     private const val CACHE_TTL_MS = 5_000L
 
     private data class CacheEntry(val addresses: List<InetAddress>, val expiresAt: Long)
@@ -59,9 +59,8 @@ object DirectDnsResolver {
             if (primary != null) add(primary)
             val secondary = sanitizeServerIp(fallbackDns)
             if (secondary != null && secondary !in this) add(secondary)
-            if ("1.1.1.1" !in this) add("1.1.1.1")
-            if ("8.8.8.8" !in this) add("8.8.8.8")
-        }
+            if (isEmpty()) add("1.1.1.1")
+        }.take(2)
 
         for (server in servers) {
             val v4 = queryUdp(clean, qType = 1, serverIp = server)
@@ -71,16 +70,24 @@ object DirectDnsResolver {
             }
         }
 
-        for (server in servers) {
-            val v6 = queryUdp(clean, qType = 28, serverIp = server)
-            if (v6.isNotEmpty()) {
-                cache[clean] = CacheEntry(v6, now + CACHE_TTL_MS)
-                return v6
-            }
+        // Fast system fallback (also covers IPv6-only mobile networks where UDP:53 to IPv4 literals is restricted)
+        val systemResolved = try {
+            InetAddress.getAllByName(clean).toList()
+        } catch (_: Exception) {
+            emptyList()
+        }
+        if (systemResolved.isNotEmpty()) {
+            cache[clean] = CacheEntry(systemResolved, now + CACHE_TTL_MS)
+            return systemResolved
         }
 
-        // Last resort (e.g., mDNS / local hostnames)
-        return InetAddress.getAllByName(clean).toList()
+        val v6 = queryUdp(clean, qType = 28, serverIp = servers.first())
+        if (v6.isNotEmpty()) {
+            cache[clean] = CacheEntry(v6, now + CACHE_TTL_MS)
+            return v6
+        }
+
+        throw java.net.UnknownHostException(clean)
     }
 
     private fun sanitizeServerIp(raw: String): String? {

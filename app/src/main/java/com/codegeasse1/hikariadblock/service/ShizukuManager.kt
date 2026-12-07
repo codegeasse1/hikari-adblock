@@ -630,6 +630,23 @@ object ShizukuManager {
      * Read `Settings.Global.HTTP_PROXY` directly without spawning a Shizuku shell,
      * used to detect a leftover local proxy from an unclean process death.
      */
+    fun isHttpProxyActiveLocal(
+        context: Context,
+        port: Int,
+        host: String = "127.0.0.1",
+    ): Boolean {
+        if (port <= 0) return false
+        return try {
+            val current = Settings.Global.getString(
+                context.contentResolver,
+                Settings.Global.HTTP_PROXY
+            )?.trim()
+            current == "$host:$port"
+        } catch (_: Exception) {
+            isHttpProxyActive(port, host)
+        }
+    }
+
     fun isOurHttpProxyConfigured(context: Context): Boolean {
         return try {
             val current = Settings.Global.getString(
@@ -679,6 +696,26 @@ object ShizukuManager {
         val mode = exec("settings get global private_dns_mode", logErrors = false).output.trim()
         val spec = exec("settings get global private_dns_specifier", logErrors = false).output.trim()
         return mode == "hostname" && spec.equals(cleanHost, ignoreCase = true)
+    }
+
+    fun isPrivateDnsAdBlockActiveLocal(
+        context: Context,
+        specifier: String = DEFAULT_PRIVATE_DNS_ADBLOCK_HOST,
+    ): Boolean {
+        val cleanHost = sanitizeHostname(specifier).ifEmpty { DEFAULT_PRIVATE_DNS_ADBLOCK_HOST }
+        return try {
+            val mode = Settings.Global.getString(
+                context.contentResolver,
+                "private_dns_mode"
+            )?.trim()
+            val spec = Settings.Global.getString(
+                context.contentResolver,
+                "private_dns_specifier"
+            )?.trim()
+            mode == "hostname" && spec.equals(cleanHost, ignoreCase = true)
+        } catch (_: Exception) {
+            isPrivateDnsAdBlockActive(cleanHost)
+        }
     }
 
     fun restoreSavedPrivateDns(context: Context?) {

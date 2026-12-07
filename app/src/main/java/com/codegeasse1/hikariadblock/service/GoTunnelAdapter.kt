@@ -1,12 +1,14 @@
 package com.codegeasse1.hikariadblock.service
 
 import android.content.Context
+import android.content.pm.PackageManager
 import android.net.ConnectivityManager
 import android.os.Build
 import android.system.OsConstants
 import com.codegeasse1.hikariadblock.data.dao.DnsLogDao
 import com.codegeasse1.hikariadblock.data.entities.DnsLogEntry
 import com.codegeasse1.hikariadblock.data.repository.FilterListRepository
+import com.codegeasse1.hikariadblock.ui.httpsfiltering.PwaPackageDetector
 import com.codegeasse1.hikariadblock.utils.AppNameResolver
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -314,14 +316,7 @@ class GoTunnelAdapter(
         // VpnService HTTP proxy path is no longer used.
         if (httpsFilteringEnabled && certDir.isNotEmpty()) {
             try {
-                val pm = context.packageManager
-                val uids = selectedBrowsers.mapNotNull { pkg ->
-                    try {
-                        pm.getPackageUid(pkg, 0)
-                    } catch (e: Exception) {
-                        null
-                    }
-                }.joinToString(",")
+                val uids = resolveMitmAllowedUids(context.packageManager, selectedBrowsers)
 
                 // Enable the stack, init CA + filter, register UIDs.
                 engine.setUseTcpStack(true)
@@ -439,6 +434,56 @@ class GoTunnelAdapter(
             isRunning = false
             false
         }
+    }
+
+    /**
+     * Resolve selected browsers + WebAPK PWAs into comma-separated UIDs for the
+     * Go MITM stack so both standalone WebAPK sockets and host-browser (Chrome)
+     * sockets receive HTTPS filtering.
+     */
+    @Suppress("DEPRECATION")
+    private fun resolveMitmAllowedUids(
+        pm: PackageManager,
+        selectedPackages: Set<String>,
+    ): String {
+        if (selectedPackages.isEmpty()) return ""
+        val uids = LinkedHashSet<Int>()
+        for (pkg in selectedPackages) {
+            try {
+                uids.add(pm.getPackageUid(pkg, 0))
+            } catch (_: Exception) {}
+        }
+        try {
+            val installedApps = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                pm.getInstalledApplications(
+                    PackageManager.ApplicationInfoFlags.of(PackageManager.GET_META_DATA.toLong())
+                )
+            } else {
+                pm.getInstalledApplications(PackageManager.GET_META_DATA)
+            }
+            for (appInfo in installedApps) {
+                val pkg = appInfo.packageName
+                val metaKeys = appInfo.metaData?.keySet() ?: emptySet()
+                if (!PwaPackageDetector.isWebApkPackage(pkg, metaKeys)) continue
+                val runtimeHost = PwaPackageDetector.resolveRuntimeHost(
+                    appInfo.metaData?.getString(PwaPackageDetector.META_RUNTIME_HOST),
+                    pkg,
+                )
+                if (pkg in selectedPackages) {
+                    uids.add(appInfo.uid)
+                    if (!runtimeHost.isNullOrEmpty()) {
+                        try {
+                            uids.add(pm.getPackageUid(runtimeHost, 0))
+                        } catch (_: Exception) {}
+                    }
+                } else if (runtimeHost != null && runtimeHost in selectedPackages) {
+                    uids.add(appInfo.uid)
+                }
+            }
+        } catch (e: Exception) {
+            Timber.w(e, "Failed to resolve WebAPK PWA UIDs for MITM")
+        }
+        return uids.joinToString(",")
     }
 
     /**

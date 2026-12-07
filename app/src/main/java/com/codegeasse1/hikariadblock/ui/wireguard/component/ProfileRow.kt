@@ -108,7 +108,7 @@ fun ProfileRow(
                     overflow = TextOverflow.Ellipsis,
                 )
                 Text(
-                    text = address,
+                    text = if (profile.config.isAmnezia) "AmneziaWG • $address" else address,
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.8f),
                     maxLines = 1,
