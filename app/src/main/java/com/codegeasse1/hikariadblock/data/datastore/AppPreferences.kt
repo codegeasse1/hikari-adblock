@@ -74,6 +74,8 @@ class AppPreferences(private val context: Context) {
         private val KEY_PAUSED_TRUSTED_SSID = stringPreferencesKey("paused_trusted_ssid")
         private val KEY_RECORD_DNS_LOGS = booleanPreferencesKey("record_dns_logs")
         private val KEY_DISMISSED_UPDATE_VERSION = stringPreferencesKey("dismissed_update_version")
+        private val KEY_SHIZUKU_PRIVATE_DNS_ADBLOCK = booleanPreferencesKey("shizuku_private_dns_adblock")
+        private val KEY_SHIZUKU_PRIVATE_DNS_PROMPTED = booleanPreferencesKey("shizuku_private_dns_prompted")
 
         const val ROUTING_MODE_DIRECT = "direct"
         const val ROUTING_MODE_WIREGUARD = "wireguard"
@@ -782,6 +784,26 @@ class AppPreferences(private val context: Context) {
     suspend fun setSplitDnsZones(zones: String) {
         context.dataStore.edit { prefs ->
             prefs[KEY_SPLIT_DNS_ZONES] = zones
+        }
+    }
+
+    val shizukuPrivateDnsAdBlock: Flow<Boolean> = context.dataStore.data.map { prefs ->
+        prefs[KEY_SHIZUKU_PRIVATE_DNS_ADBLOCK] ?: false
+    }
+
+    val shizukuPrivateDnsPrompted: Flow<Boolean> = context.dataStore.data.map { prefs ->
+        prefs[KEY_SHIZUKU_PRIVATE_DNS_PROMPTED] ?: false
+    }
+
+    suspend fun setShizukuPrivateDnsAdBlock(enabled: Boolean) {
+        context.dataStore.edit { prefs ->
+            prefs[KEY_SHIZUKU_PRIVATE_DNS_ADBLOCK] = enabled
+        }
+    }
+
+    suspend fun setShizukuPrivateDnsPrompted(prompted: Boolean) {
+        context.dataStore.edit { prefs ->
+            prefs[KEY_SHIZUKU_PRIVATE_DNS_PROMPTED] = prompted
         }
     }
 }

@@ -316,6 +316,11 @@ class ShizukuHttpProxyServer(
         }
     }
 
+    fun closeAllActiveSessions() {
+        activeSessions.forEach { it.closeQuietly() }
+        activeSessions.clear()
+    }
+
     fun stop() {
         running.set(false)
         boundPort = 0

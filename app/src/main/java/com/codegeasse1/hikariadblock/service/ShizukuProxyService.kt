@@ -11,7 +11,6 @@ import android.database.ContentObserver
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
-import android.net.NetworkRequest
 import android.net.Uri
 import android.os.Build
 import android.os.Handler
@@ -48,6 +47,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.drop
 import org.koin.java.KoinJavaComponent.getKoin
 import timber.log.Timber
@@ -127,6 +127,18 @@ class ShizukuProxyService : Service() {
          */
         fun reportIptablesBlocked() {
             _iptablesBlocked.value = true
+        }
+
+        private val _isHttpProxyFallbackActive = kotlinx.coroutines.flow.MutableStateFlow(false)
+        val isHttpProxyFallbackActive: kotlinx.coroutines.flow.StateFlow<Boolean> =
+            _isHttpProxyFallbackActive.asStateFlow()
+
+        private val _showPrivateDnsPrompt = kotlinx.coroutines.flow.MutableStateFlow(false)
+        val showPrivateDnsPrompt: kotlinx.coroutines.flow.StateFlow<Boolean> =
+            _showPrivateDnsPrompt.asStateFlow()
+
+        fun dismissPrivateDnsPrompt() {
+            _showPrivateDnsPrompt.value = false
         }
 
         fun start(context: Context): Boolean {
@@ -248,6 +260,9 @@ class ShizukuProxyService : Service() {
 
     @Volatile
     private var hybridNetworkCallback: ConnectivityManager.NetworkCallback? = null
+
+    @Volatile
+    private var activeDefaultNetwork: Network? = null
 
     override fun onCreate() {
         super.onCreate()
@@ -375,6 +390,14 @@ class ShizukuProxyService : Service() {
                     }
                 }
             }
+        }
+        serviceScope.launch {
+            appPrefs.shizukuPrivateDnsAdBlock
+                .distinctUntilChanged()
+                .drop(1)
+                .collectLatest { enabled ->
+                    applyPrivateDnsRuntime(enabled)
+                }
         }
     }
 
@@ -539,7 +562,12 @@ class ShizukuProxyService : Service() {
                             if (port > 0 && ShizukuManager.setHttpProxy("127.0.0.1", port)) {
                                 httpProxyPort = port
                                 activeMode = ShizukuBackendMode.HTTP_PROXY
-                                privateDnsAppliedInHttpMode = ShizukuManager.setPrivateDnsAdBlock(this@ShizukuProxyService)
+                                val usePrivateDns = appPrefs.shizukuPrivateDnsAdBlock.first()
+                                privateDnsAppliedInHttpMode = if (usePrivateDns) {
+                                    ShizukuManager.setPrivateDnsAdBlock(this@ShizukuProxyService)
+                                } else {
+                                    false
+                                }
                                 proxyStarted = true
                                 Timber.d(
                                     "Shizuku non-root hybrid protection active on 127.0.0.1:$port " +
@@ -586,6 +614,11 @@ class ShizukuProxyService : Service() {
 
                 startWatchdogJob?.cancel()
                 _state.value = VpnState.RUNNING
+                val isHttpFallback = activeMode == ShizukuBackendMode.HTTP_PROXY
+                _isHttpProxyFallbackActive.value = isHttpFallback
+                if (isHttpFallback && !appPrefs.shizukuPrivateDnsPrompted.first()) {
+                    _showPrivateDnsPrompt.value = true
+                }
                 appPrefs.setVpnEnabled(true)
                 ShizukuManager.pendingEnable = false
                 if (!preserveUptimeOnRestart || startTimestamp == 0L) {
@@ -617,6 +650,8 @@ class ShizukuProxyService : Service() {
     }
 
     private fun teardownActiveBackend(restorePrivateDns: Boolean = true) {
+        _isHttpProxyFallbackActive.value = false
+        _showPrivateDnsPrompt.value = false
         unregisterHybridGuards()
         DirectDnsResolver.clearCache()
         when (activeMode) {
@@ -809,6 +844,7 @@ class ShizukuProxyService : Service() {
             }
 
             val dnsNeedsApply = privateDnsAppliedInHttpMode &&
+                !isDefaultNetworkCaptivePortal() &&
                 !ShizukuManager.isPrivateDnsAdBlockActiveLocal(this)
 
             if (!proxyNeedsApply && !dnsNeedsApply) return
@@ -860,9 +896,15 @@ class ShizukuProxyService : Service() {
         try {
             val cm = getSystemService(ConnectivityManager::class.java)
             if (cm != null) {
+                activeDefaultNetwork = cm.activeNetwork
                 val cb = object : ConnectivityManager.NetworkCallback() {
                     override fun onAvailable(network: Network) {
+                        val previous = activeDefaultNetwork
+                        activeDefaultNetwork = network
                         DirectDnsResolver.clearCache()
+                        if (previous != null && previous != network) {
+                            httpProxyServer?.closeAllActiveSessions()
+                        }
                         if (_state.value == VpnState.RUNNING && activeMode == ShizukuBackendMode.HTTP_PROXY) {
                             serviceScope.launch(Dispatchers.IO) {
                                 delay(250L)
@@ -871,19 +913,69 @@ class ShizukuProxyService : Service() {
                         }
                     }
 
+                    override fun onCapabilitiesChanged(
+                        network: Network,
+                        networkCapabilities: NetworkCapabilities
+                    ) {
+                        if (network == activeDefaultNetwork &&
+                            networkCapabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) &&
+                            _state.value == VpnState.RUNNING &&
+                            activeMode == ShizukuBackendMode.HTTP_PROXY
+                        ) {
+                            serviceScope.launch(Dispatchers.IO) {
+                                enforceHybridSettingsIfNeeded(force = false)
+                            }
+                        }
+                    }
+
                     override fun onLost(network: Network) {
                         DirectDnsResolver.clearCache()
+                        if (activeDefaultNetwork == network) {
+                            activeDefaultNetwork = null
+                            httpProxyServer?.closeAllActiveSessions()
+                        }
                     }
                 }
-                val req = NetworkRequest.Builder()
-                    .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-                    .build()
-                cm.registerNetworkCallback(req, cb)
+                cm.registerDefaultNetworkCallback(cb)
                 hybridNetworkCallback = cb
             }
         } catch (e: Exception) {
             Timber.w(e, "Failed to register Shizuku network callback")
         }
+    }
+
+    private fun applyPrivateDnsRuntime(enabled: Boolean) {
+        synchronized(hybridEnforceLock) {
+            if (_state.value != VpnState.RUNNING || activeMode != ShizukuBackendMode.HTTP_PROXY) {
+                return
+            }
+            if (!ShizukuManager.isBinderAlive()) {
+                ShizukuManager.waitForBinder(1_000L)
+            }
+            if (!ShizukuManager.isBinderAlive() || !ShizukuManager.hasPermission()) {
+                Timber.w("Shizuku binder unavailable while toggling Private DNS ($enabled)")
+                return
+            }
+            if (enabled) {
+                privateDnsAppliedInHttpMode = ShizukuManager.setPrivateDnsAdBlock(this@ShizukuProxyService)
+                Timber.d("Instantly enabled Private DNS AdBlock (applied=$privateDnsAppliedInHttpMode)")
+            } else {
+                // Clear guard flag BEFORE restoring so ContentObserver / watchdog cannot re-apply it.
+                privateDnsAppliedInHttpMode = false
+                ShizukuManager.restoreSavedPrivateDns(this@ShizukuProxyService)
+                DirectDnsResolver.clearCache()
+                Timber.d("Instantly disabled Private DNS AdBlock")
+            }
+        }
+    }
+
+    private fun isDefaultNetworkCaptivePortal(): Boolean = try {
+        val cm = getSystemService(ConnectivityManager::class.java)
+        val active = cm?.activeNetwork
+        val caps = if (active != null) cm.getNetworkCapabilities(active) else null
+        caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_CAPTIVE_PORTAL) == true
+    } catch (_: Exception) {
+        false
     }
 
     private fun unregisterHybridGuards() {
@@ -900,6 +992,7 @@ class ShizukuProxyService : Service() {
             } catch (_: Exception) {}
         }
         hybridNetworkCallback = null
+        activeDefaultNetwork = null
     }
 
     private fun lookupClientUidViaShizuku(clientPort: Int): Int {
@@ -935,6 +1028,8 @@ class ShizukuProxyService : Service() {
         Timber.d("ShizukuProxyService onDestroy")
         val neededTeardown = _state.value != VpnState.STOPPED
         _state.value = VpnState.STOPPED
+        _isHttpProxyFallbackActive.value = false
+        _showPrivateDnsPrompt.value = false
         startTimestamp = 0L
         startJob?.cancel()
         watchdogJob?.cancel()

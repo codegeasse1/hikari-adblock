@@ -78,6 +78,9 @@ import com.codegeasse1.hikariadblock.ui.wireguard.WireGuardEditScreen
 import com.codegeasse1.hikariadblock.ui.wireguard.WireGuardImportScreen
 import com.codegeasse1.hikariadblock.service.ShizukuProxyService
 import com.codegeasse1.hikariadblock.ui.dialog.ShizukuBlockedDialog
+import com.codegeasse1.hikariadblock.ui.dialog.ShizukuPrivateDnsDialog
+import com.codegeasse1.hikariadblock.utils.AppScope
+import kotlinx.coroutines.launch
 import org.koin.compose.koinInject
 
 @SuppressLint("UnusedMaterial3ScaffoldPaddingParameter")
@@ -126,6 +129,33 @@ fun HomeApp(
             onSwitchToDirect = {
                 ShizukuProxyService.dismissIptablesBlocked()
                 onSwitchToDirectMode()
+            }
+        )
+    }
+
+    val showShizukuPrivateDnsPrompt by ShizukuProxyService.showPrivateDnsPrompt
+        .collectAsStateWithLifecycle(initialValue = false)
+    if (showShizukuPrivateDnsPrompt) {
+        ShizukuPrivateDnsDialog(
+            onDismiss = {
+                ShizukuProxyService.dismissPrivateDnsPrompt()
+                AppScope.scope.launch {
+                    appPrefs.setShizukuPrivateDnsPrompted(true)
+                }
+            },
+            onTurnOn = {
+                ShizukuProxyService.dismissPrivateDnsPrompt()
+                AppScope.scope.launch {
+                    appPrefs.setShizukuPrivateDnsPrompted(true)
+                    appPrefs.setShizukuPrivateDnsAdBlock(true)
+                }
+            },
+            onKeepOff = {
+                ShizukuProxyService.dismissPrivateDnsPrompt()
+                AppScope.scope.launch {
+                    appPrefs.setShizukuPrivateDnsPrompted(true)
+                    appPrefs.setShizukuPrivateDnsAdBlock(false)
+                }
             }
         )
     }

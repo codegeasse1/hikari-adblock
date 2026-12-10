@@ -35,7 +35,7 @@ import kotlinx.coroutines.launch
 import timber.log.Timber
 
 class HomeViewModel(
-    appPrefs: AppPreferences,
+    private val appPrefs: AppPreferences,
     dnsLogDao: DnsLogDao,
     private val filterRepo: FilterListRepository,
     profileDao: ProtectionProfileDao,
@@ -146,6 +146,23 @@ class HomeViewModel(
             mode != AppPreferences.ROUTING_MODE_SHIZUKU &&
             strict
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), false)
+
+    val shizukuHttpProxyFallbackActive: StateFlow<Boolean> = combine(
+        vpnEnabled,
+        routingMode,
+        ShizukuProxyService.isHttpProxyFallbackActive
+    ) { enabled, mode, fallbackActive ->
+        enabled && mode == AppPreferences.ROUTING_MODE_SHIZUKU && fallbackActive
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), false)
+
+    val shizukuPrivateDnsAdBlockEnabled: StateFlow<Boolean> = appPrefs.shizukuPrivateDnsAdBlock
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), false)
+
+    fun setShizukuPrivateDnsAdBlock(enabled: Boolean) {
+        viewModelScope.launch {
+            appPrefs.setShizukuPrivateDnsAdBlock(enabled)
+        }
+    }
 
     init {
         // Uptime ticker — only ticks while VPN, Root Proxy or Shizuku is RUNNING

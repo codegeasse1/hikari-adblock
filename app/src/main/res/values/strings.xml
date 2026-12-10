@@ -592,4 +592,11 @@
     <string name="update_failed">Update failed: %1$s</string>
     <string name="update_view_release">Release page</string>
     <string name="update_later">Later</string>
+    <string name="shizuku_private_dns_dialog_title">Non-Root Shizuku Mode</string>
+    <string name="shizuku_private_dns_dialog_desc">Shell iptables is blocked on this device, so Shizuku mode is filtering via a local HTTP proxy.\n\nBrowsers and proxy-aware apps are blocked locally, but some in-app ads (apps that ignore system HTTP proxy) may leak.\n\nRecommended: Turn on AdGuard Private DNS (dns.adguard-dns.com) for full system-wide blocking. You can toggle it on or off anytime from the Home screen if switching networks causes connection issues.</string>
+    <string name="shizuku_private_dns_turn_on">Turn On</string>
+    <string name="shizuku_private_dns_keep_off">Keep Off</string>
+    <string name="home_shizuku_private_dns_title">AdGuard Private DNS</string>
+    <string name="home_shizuku_private_dns_on_desc">On — blocks in-app ads bypassing HTTP proxy</string>
+    <string name="home_shizuku_private_dns_off_desc">Off — local HTTP proxy only (safer network switch)</string>
 </resources>
